@@ -16,12 +16,7 @@ import sys
 import time
 from pathlib import Path
 
-import numpy as np
-import pydicom
 import streamlit as st
-import torch
-import yaml
-from PIL import Image
 
 _ROOT = Path(__file__).resolve().parent.parent
 _logo_favicon = _ROOT / "assets" / "logo.png"
@@ -33,21 +28,6 @@ st.set_page_config(
 
 sys.path.insert(0, str(_ROOT))
 sys.path.insert(0, str(_ROOT / "src"))
-
-from src.datasets import build_transforms  # noqa: E402
-from src.gradcam import (  # noqa: E402
-    GradCAM,
-    get_target_layer,
-    overlay_heatmap,
-    compute_saliency_metrics,
-    evaluate_lesion_correspondence,
-    extract_breast_tissue_mask,
-    COLORMAP_DICT,
-)
-from src.model import get_model  # noqa: E402
-from src.prepare_cbis_ddsm import dicom_to_pil  # noqa: E402
-from src.quality import check_mammogram_quality  # noqa: E402
-from src.utils import get_device, load_checkpoint  # noqa: E402
 
 from oncosense_common import (  # noqa: E402
     CONFIG_PATH,
@@ -70,20 +50,12 @@ from oncosense_common import (  # noqa: E402
 )
 
 st.markdown(CSS, unsafe_allow_html=True)
-# No navbar on this page anymore, so reclaim the top space that was
-# reserved to clear it.
 st.markdown(
     '<style>.block-container { padding-top: 2rem !important; }</style>',
     unsafe_allow_html=True,
 )
-# Rendered before the auth gate below so the floating AI assistant shows
-# on this page regardless of sign-in state (including the login screen).
 render_floating_ai_widget()
 
-# Ambient background (reuses the hero's glow + grain treatment) so the plain
-# dark page -- especially the login screen, which has no hero image of its
-# own -- doesn't look flat. Fixed + z-index:-1 so it sits behind everything
-# and never intercepts clicks.
 st.markdown(
     """
     <div style="position:fixed; inset:0; z-index:-1; overflow:hidden; pointer-events:none;">
@@ -95,6 +67,103 @@ st.markdown(
 )
 
 
+def render_login() -> None:
+    """Gated clinician sign-in screen shown before the screening workspace."""
+    st.markdown('<div class="login-topspace"></div>', unsafe_allow_html=True)
+    _, col_center, _ = st.columns([1, 1.15, 1])
+    with col_center:
+        with st.container(key="login_card", border=True):
+            st.markdown(
+                f"""
+                <div class="login-badge"><span class="dot"></span> Clinician access only</div>
+                <div class="login-logo">
+                  {logo_img_tag(150)}
+                  <p>Sign in with your clinical credentials to access the<br>
+                  mammography screening workspace.</p>
+                </div>
+                <div class="login-divider"></div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+            error = st.session_state.pop("login_error", None)
+            if error:
+                st.markdown(f'<div class="login-error">&#9888;&nbsp; {error}</div>', unsafe_allow_html=True)
+
+            with st.form("doctor_login_form", clear_on_submit=False):
+                full_name = st.text_input("Full name", placeholder="Dr. Jane Smith")
+                email = st.text_input("Work email", placeholder="jane.smith@hospital.org")
+                password = st.text_input("Password", type="password", placeholder="••••••••")
+                st.checkbox("Keep me signed in on this device", key="login_remember")
+                submitted = st.form_submit_button("Sign in to OncoSense")
+            st.markdown(
+                '<div style="text-align:center; margin-top:12px;"><a href="/" target="_self" style="color:hsl(var(--muted)); font-size:12.5px; text-decoration:none;">&larr; Back to Home</a></div>',
+                unsafe_allow_html=True,
+            )
+
+            if submitted:
+                if not full_name.strip() or not email.strip() or not password:
+                    st.session_state["login_error"] = "Please fill in your name, email, and password to continue."
+                elif "@" not in email or "." not in email.split("@")[-1]:
+                    st.session_state["login_error"] = "Enter a valid work email address."
+                elif len(password) < 4:
+                    st.session_state["login_error"] = "Password must be at least 4 characters."
+                else:
+                    st.session_state["authenticated"] = True
+                    st.session_state["doctor_name"] = full_name.strip()
+                    st.session_state["doctor_email"] = email.strip()
+                    set_login_cookie(
+                        full_name.strip(), email.strip(),
+                        remember=st.session_state.get("login_remember", True),
+                    )
+                st.rerun()
+
+
+# ------------------------------------------------------------- Auth gate --
+# Check authentication immediately before importing heavy ML / PyTorch libraries.
+# This ensures the login screen renders instantaneously (<0.1s) instead of
+# stalling for minutes while multi-gigabyte neural net DLLs are loaded.
+browser_cookies = get_browser_cookies()
+
+st.session_state.setdefault("authenticated", False)
+st.session_state.setdefault("doctor_name", "")
+st.session_state.setdefault("doctor_email", "")
+
+if not st.session_state["authenticated"]:
+    restored = restore_login_from_cookies(browser_cookies)
+    if restored:
+        st.session_state["authenticated"] = True
+        st.session_state["doctor_name"], st.session_state["doctor_email"] = restored
+
+if not st.session_state["authenticated"]:
+    render_login()
+    st.stop()
+
+# --------------------------------------------------------------------------
+# Authenticated clinician session: Now load ML, PyTorch, DICOM, and Grad-CAM.
+# --------------------------------------------------------------------------
+import numpy as np
+import pydicom
+import torch
+import yaml
+from PIL import Image
+
+from src.datasets import build_transforms  # noqa: E402
+from src.gradcam import (  # noqa: E402
+    GradCAM,
+    get_target_layer,
+    overlay_heatmap,
+    compute_saliency_metrics,
+    evaluate_lesion_correspondence,
+    extract_breast_tissue_mask,
+    COLORMAP_DICT,
+)
+from src.model import get_model  # noqa: E402
+from src.prepare_cbis_ddsm import dicom_to_pil  # noqa: E402
+from src.quality import check_mammogram_quality  # noqa: E402
+from src.utils import get_device, load_checkpoint  # noqa: E402
+
+
 @st.cache_resource
 def load_model_and_config():
     with open(CONFIG_PATH) as f:
@@ -103,7 +172,10 @@ def load_model_and_config():
     # Using CPU for Streamlit web serving ensures thread-safe inference across
     # concurrent sessions and prevents CUDA multi-threading context errors (CUDA 201/999).
     device = torch.device("cpu")
-    model = get_model(cfg["model"]["arch"], cfg["num_classes"], cfg["model"]["pretrained"]).to(device)
+    # Instantiate architecture with pretrained=False so PyTorch doesn't perform
+    # an unnecessary network download check for ImageNet weights -- load_checkpoint
+    # immediately restores the full fine-tuned OncoSense weights from disk below.
+    model = get_model(cfg["model"]["arch"], cfg["num_classes"], pretrained=False).to(device)
     ckpt_path = Path(cfg["output"]["checkpoint_dir"]) / f"{cfg['output']['run_name']}_best.pth"
     model = load_checkpoint(model, ckpt_path, device)
     model.eval()
@@ -210,71 +282,7 @@ def build_clinical_narrative(is_elevated: bool, age, family_history, previous_ca
     }
 
 
-def render_login() -> None:
-    """Gated clinician sign-in screen shown before the screening workspace."""
-    st.markdown('<div class="login-topspace"></div>', unsafe_allow_html=True)
-    _, col_center, _ = st.columns([1, 1.15, 1])
-    with col_center:
-        with st.container(key="login_card", border=True):
-            st.markdown(
-                f"""
-                <div class="login-badge"><span class="dot"></span> Clinician access only</div>
-                <div class="login-logo">
-                  {logo_img_tag(50)}
-                  <div class="brand-title">OncoSense</div>
-                  <p>Sign in with your clinical credentials to access the<br>
-                  mammography screening workspace.</p>
-                </div>
-                <div class="login-divider"></div>
-                """,
-                unsafe_allow_html=True,
-            )
 
-            error = st.session_state.pop("login_error", None)
-            if error:
-                st.markdown(f'<div class="login-error">&#9888;&nbsp; {error}</div>', unsafe_allow_html=True)
-
-            with st.form("doctor_login_form", clear_on_submit=False):
-                full_name = st.text_input("Full name", placeholder="Dr. Jane Smith")
-                email = st.text_input("Work email", placeholder="jane.smith@hospital.org")
-                password = st.text_input("Password", type="password", placeholder="••••••••")
-                st.checkbox("Keep me signed in on this device", key="login_remember")
-                submitted = st.form_submit_button("Sign in to OncoSense")
-
-            if submitted:
-                if not full_name.strip() or not email.strip() or not password:
-                    st.session_state["login_error"] = "Please fill in your name, email, and password to continue."
-                elif "@" not in email or "." not in email.split("@")[-1]:
-                    st.session_state["login_error"] = "Enter a valid work email address."
-                elif len(password) < 4:
-                    st.session_state["login_error"] = "Password must be at least 4 characters."
-                else:
-                    st.session_state["authenticated"] = True
-                    st.session_state["doctor_name"] = full_name.strip()
-                    st.session_state["doctor_email"] = email.strip()
-                    set_login_cookie(
-                        full_name.strip(), email.strip(),
-                        remember=st.session_state.get("login_remember", True),
-                    )
-                st.rerun()
-
-
-
-browser_cookies = get_browser_cookies()
-
-st.session_state.setdefault("authenticated", False)
-st.session_state.setdefault("doctor_name", "")
-st.session_state.setdefault("doctor_email", "")
-
-if not st.session_state["authenticated"]:
-    restored = restore_login_from_cookies(browser_cookies)
-    if restored:
-        st.session_state["authenticated"] = True
-        st.session_state["doctor_name"], st.session_state["doctor_email"] = restored
-
-if not st.session_state["authenticated"]:
-    render_login()
-    st.stop()
 
 # ---------------------------------------------------------------- Sidebar --
 doctor_name = st.session_state.get("doctor_name") or "Doctor"
@@ -285,8 +293,7 @@ with st.sidebar:
     st.markdown(
         f"""
         <div class="brand">
-          {logo_img_tag(28)}
-          <span>OncoSense</span>
+          {logo_img_tag(120)}
         </div>
         <div class="profile" style="border-top:none; padding-top:0; margin:18px 0 16px;">
           <div class="avatar">{doctor_initials}</div>
@@ -326,7 +333,8 @@ with st.sidebar:
         st.rerun()
 
 # ------------------------------------------------------------- Main flow --
-cfg, device, model, cam_engine = load_model_and_config()
+with st.spinner("Initializing AI screening model..."):
+    cfg, device, model, cam_engine = load_model_and_config()
 
 # ----------------------------------------------------------------- Screening
 st.markdown('<div id="upload-section"></div>', unsafe_allow_html=True)
@@ -902,7 +910,7 @@ else:
 
         report_sheet_inner = f"""
           <div class="report-brand">
-            <div class="brand" style="color:#18313a;">{logo_img_tag(24)}<span>OncoSense</span></div>
+            <div class="brand" style="color:#18313a;">{logo_img_tag(120)}</div>
             <span>Educational coursework project</span>
           </div>
           <div class="report-section">

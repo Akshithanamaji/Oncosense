@@ -641,10 +641,13 @@ LOGO_PATH = Path(__file__).parent / "assets" / "logo.png"
 
 
 @st.cache_data
-def load_logo_b64(max_width: int = 256) -> str | None:
+def load_logo_b64(max_width: int = 256, modified_at_ns: int | None = None) -> str | None:
     """Base64-encodes assets/logo.png (the project's real logo) as PNG,
-    preserving transparency, downsized for a small inline data URI."""
+    preserving transparency, downsized for a small inline data URI. The file
+    timestamp is part of the cache key so replacing the logo refreshes it."""
     if not LOGO_PATH.exists():
+        return None
+    if modified_at_ns is not None and LOGO_PATH.stat().st_mtime_ns != modified_at_ns:
         return None
     img = Image.open(LOGO_PATH).convert("RGBA")
     if img.width > max_width:
@@ -656,7 +659,8 @@ def load_logo_b64(max_width: int = 256) -> str | None:
 
 
 def logo_data_url() -> str:
-    b64 = load_logo_b64()
+    modified_at_ns = LOGO_PATH.stat().st_mtime_ns if LOGO_PATH.exists() else None
+    b64 = load_logo_b64(modified_at_ns=modified_at_ns)
     return f"data:image/png;base64,{b64}" if b64 else ""
 
 
@@ -670,7 +674,9 @@ def logo_img_tag(size: int = 32, extra_style: str = "") -> str:
         return ""
     return (
         f'<img src="{url}" alt="OncoSense logo" '
-        f'style="width:{size}px; height:{size}px; object-fit:contain; flex-shrink:0; {extra_style}">'
+        f'style="width:auto; height:{size}px; max-width:{size * 3 // 2}px; '
+        f'object-fit:contain; '
+        f'display:block; flex-shrink:0; {extra_style}">'
     )
 
 
@@ -1830,7 +1836,6 @@ div[data-testid="stRadio"] label p { color: hsl(var(--text)) !important; font-si
 .login-badge { display: flex; justify-content: center; gap: 7px; align-items: center; color: hsl(var(--accent)); font-size: 10.5px; font-weight: 700; letter-spacing: .5px; text-transform: uppercase; margin-bottom: 18px; }
 .login-logo { display: flex; flex-direction: column; align-items: center; gap: 10px; margin-bottom: 22px; text-align: center; }
 .login-logo .brand-mark { width: 50px; height: 50px; border-radius: 16px; background: linear-gradient(135deg,#F6A6C1,#C9578B); color: #1a0a12; display: grid; place-items: center; font-size: 22px; }
-.login-logo .brand-title { font-family: var(--font-display); font-style: italic; font-weight: 400; color: hsl(var(--text)); font-size: 26px; letter-spacing: -.01em; }
 .login-logo p { color: hsl(var(--muted)); font-size: 12.5px; margin-top: 6px; line-height: 1.5; }
 .login-divider { border-top: 1px solid hsl(var(--stroke)); margin: 6px 0 18px; }
 .login-error { background: rgba(232,117,165,.12); border: 1px solid rgba(232,117,165,.35); color: #f0a9c6; padding: 10px 12px; border-radius: 10px; font-size: 12px; margin-bottom: 14px; display: flex; gap: 8px; align-items: flex-start; line-height: 1.5; }

@@ -66,19 +66,17 @@ st.markdown(
 )
 render_intro_loader()
 
-# Minimal brand mark (logo + "OncoSense") in the header area -- intentionally
+# Minimal brand mark in the header area -- intentionally
 # NOT the old full navigation pill (links/CTA/hamburger), which was removed.
 # Styles are inlined rather than reusing the .logo/.logo-span CSS classes,
 # since those are scoped under .site-navbar (not present on this page).
 st.markdown(
     f"""
-    <div style="position:fixed; top:18px; left:24px; z-index:9000;
-                display:flex; align-items:center; gap:10px;">
-      <a href="#hero" style="text-decoration:none; display:flex; align-items:center;">
-        {logo_img_tag(34)}
+    <div style="position:fixed; top:0; left:24px; z-index:9000;
+                display:flex; align-items:center;">
+      <a href="#hero" aria-label="OncoSense home" style="text-decoration:none; display:flex; align-items:center;">
+        {logo_img_tag(190)}
       </a>
-      <a href="#hero" style="text-decoration:none; font-family:var(--font-display); font-style:italic;
-                             font-size:21px; color:hsl(var(--text)); letter-spacing:-.01em;">OncoSense</a>
     </div>
     """,
     unsafe_allow_html=True,

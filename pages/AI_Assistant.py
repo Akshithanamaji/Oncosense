@@ -58,12 +58,10 @@ st.markdown(
 # Education.py's header treatment since this page also has no sidebar.
 st.markdown(
     f"""
-    <div style="position:fixed; top:18px; left:24px; z-index:9000;
-                display:flex; align-items:center; gap:10px;">
-      <a href="/" target="_self" style="text-decoration:none; display:flex; align-items:center; gap:10px;">
-        {logo_img_tag(34)}
-        <span style="font-family:var(--font-display); font-style:italic; font-size:21px;
-                     color:hsl(var(--text)); letter-spacing:-.01em;">OncoSense</span>
+    <div style="position:fixed; top:0; left:24px; z-index:9000;
+                display:flex; align-items:center;">
+      <a href="/" target="_self" aria-label="OncoSense home" style="text-decoration:none; display:flex; align-items:center;">
+        {logo_img_tag(190)}
       </a>
     </div>
     <div style="position:fixed; top:18px; right:24px; z-index:9000; display:flex; gap:10px;">

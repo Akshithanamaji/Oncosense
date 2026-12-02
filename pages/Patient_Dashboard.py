@@ -100,8 +100,7 @@ if not st.session_state["patient_authenticated"]:
                 f"""
                 <div class="login-badge"><span class="dot"></span> Patient access only</div>
                 <div class="login-logo">
-                  {logo_img_tag(50)}
-                  <div class="brand-title">OncoSense</div>
+                  {logo_img_tag(150)}
                   <p>Sign in to view your portal.</p>
                 </div>
                 <div class="login-divider"></div>
@@ -141,8 +140,7 @@ with st.sidebar:
     st.markdown(
         f"""
         <div class="brand">
-          {logo_img_tag(28)}
-          <span>OncoSense</span>
+          {logo_img_tag(120)}
         </div>
         <div class="profile" style="border-top:none; padding-top:0; margin:18px 0 16px;">
           <div class="avatar">{patient_initials}</div>

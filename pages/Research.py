@@ -14,16 +14,17 @@ from pathlib import Path
 
 import streamlit as st
 
+_ROOT = Path(__file__).resolve().parent.parent
+_logo_favicon = _ROOT / "assets" / "logo.png"
 st.set_page_config(
     page_title="Advanced Research & Clinical Validation · OncoSense",
-    page_icon="🔬",
+    page_icon=str(_logo_favicon) if _logo_favicon.exists() else "\U0001FA7B",
     layout="wide",
 )
 
 # ---------------------------------------------------------------------------
 # Path setup
 # ---------------------------------------------------------------------------
-_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT))
 sys.path.insert(0, str(_ROOT / "src"))
 
@@ -138,7 +139,7 @@ train_log = load_training_log()
 # ---------------------------------------------------------------------------
 # Header
 # ---------------------------------------------------------------------------
-logo_tag = logo_img_tag(34)
+logo_tag = logo_img_tag(190, "transform:translateY(-16px);")
 st.markdown(
     f"""
     <div style="display:flex; align-items:center; gap:14px; margin-bottom:8px;">
