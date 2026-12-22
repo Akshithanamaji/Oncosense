@@ -30,9 +30,25 @@ sys.path.insert(0, str(_ROOT / "src"))
 
 import numpy as np
 import pandas as pd
-from oncosense_common import CSS, logo_img_tag, render_floating_ai_widget
+from oncosense_common import CSS, desktop_header_html, inject_spa_navigation, install_page_router, logo_img_tag, render_floating_ai_widget, render_mobile_navbar
 
-st.markdown(f"<style>{CSS}</style>", unsafe_allow_html=True)
+install_page_router("/Research")
+
+st.markdown(CSS, unsafe_allow_html=True)
+inject_spa_navigation()
+render_mobile_navbar("/Research")
+st.markdown(
+    """
+    <style>
+    section[data-testid="stSidebar"] { display: none !important; }
+    div[data-testid="stSidebarCollapsedControl"] { display: none !important; }
+    @media (min-width: 1025px) {
+      .block-container { padding-top: 2rem !important; }
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
 # Custom styles for research analytics
 st.markdown("""
@@ -139,11 +155,10 @@ train_log = load_training_log()
 # ---------------------------------------------------------------------------
 # Header
 # ---------------------------------------------------------------------------
-logo_tag = logo_img_tag(190, "transform:translateY(-16px);")
 st.markdown(
     f"""
-    <div style="display:flex; align-items:center; gap:14px; margin-bottom:8px;">
-        {logo_tag}
+    {desktop_header_html()}
+    <div style="display:flex; align-items:center; gap:14px; flex-wrap:wrap; margin-bottom:8px;">
         <div>
             <div style="font-size:11px; text-transform:uppercase; letter-spacing:.25em; color:hsl(var(--muted)); font-weight:600;">Advanced Research &amp; Clinical Audit</div>
             <div style="font-family:var(--font-display); font-style:italic; font-size:clamp(1.7rem,3.2vw,2.5rem); color:hsl(var(--text)); line-height:1.1;">
@@ -200,11 +215,13 @@ with tab_perf:
             st.markdown('<div style="font-size:11px; text-transform:uppercase; letter-spacing:.15em; color:hsl(var(--muted)); font-weight:600; margin-bottom:12px;">Confusion Matrix</div>', unsafe_allow_html=True)
             cm = ev["confusion_matrix"]
             st.markdown(f"""
-            <table class="cm-table">
+            <div class="table-scroll-wrap">
+              <table class="cm-table">
                 <tr><th></th><th>Pred Benign</th><th>Pred Malignant</th></tr>
                 <tr><th>True Benign</th><td class="cm-cell-tn">{cm['tn']}</td><td class="cm-cell-fp">{cm['fp']}</td></tr>
                 <tr><th>True Malignant</th><td class="cm-cell-fn">{cm['fn']}</td><td class="cm-cell-tp">{cm['tp']}</td></tr>
-            </table>
+              </table>
+            </div>
             <div style="text-align:center; font-size:11px; color:hsl(var(--muted)); margin-top:10px;">
                 Total Held-out Test Images: {ev['num_images']} (Benign: {b_cnt}, Malignant: {m_cnt})
             </div>
@@ -300,7 +317,8 @@ with tab_bias:
                 """
 
             st.markdown(f"""
-            <table class="bias-table">
+            <div class="table-scroll-wrap">
+              <table class="bias-table">
                 <thead>
                     <tr>
                         <th>Subgroup Cohort</th>
@@ -314,7 +332,8 @@ with tab_bias:
                 <tbody>
                     {rows_html}
                 </tbody>
-            </table>
+              </table>
+            </div>
             """, unsafe_allow_html=True)
 
         st.markdown("""
@@ -391,7 +410,8 @@ with tab_robust:
                     """
 
                 st.markdown(f"""
-                <table class="bias-table" style="margin-top:4px;">
+                <div class="table-scroll-wrap">
+                  <table class="bias-table" style="margin-top:4px;">
                     <thead>
                         <tr>
                             <th>Condition</th>
@@ -404,7 +424,8 @@ with tab_robust:
                     <tbody>
                         {r_rows}
                     </tbody>
-                </table>
+                  </table>
+                </div>
                 """, unsafe_allow_html=True)
 
         st.markdown("""

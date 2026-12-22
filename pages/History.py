@@ -1,10 +1,12 @@
 """OncoSense -- patient screening history.
 
 Every completed analysis on the Screening page (pages/Screening.py) is
-logged here: who was screened, their details, and the full report that was
-generated for them. This page is the clinician's record of past screenings,
-reachable at /History.
+logged here. The list stays deliberately compact: each record is a single
+row with the patient's name on the left and three icon actions (download
+image, download report, delete) on the right. This page is the clinician's
+record of past screenings, reachable at /History.
 """
+import html as _html
 import sys
 import time
 from pathlib import Path
@@ -23,30 +25,351 @@ sys.path.insert(0, str(_ROOT))
 
 from oncosense_common import (  # noqa: E402
     CSS,
-    HISTORY_PATH,
-    IMAGES_DIR,
     REPORTS_DIR,
     clear_login_cookie,
+    desktop_header_html,
     delete_screening_history_row,
-    format_stage_name,
     get_browser_cookies,
+    install_page_router,
     logo_img_tag,
     read_screening_history,
     render_floating_ai_widget,
     restore_login_from_cookies,
 )
 
-st.markdown(CSS, unsafe_allow_html=True)
-st.markdown(
-    '<style>.block-container { padding-top: 2rem !important; }</style>',
-    unsafe_allow_html=True,
+install_page_router("/History")
+
+HISTORY_PAGE_CSS = """
+<style>
+/* ------------------------------------------------ Compact history rows */
+/* One slim row per screening record: patient name on the left, three icon
+   buttons on the right. Nothing else is rendered in the record list. */
+.stApp .st-key-history_list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px !important;
+  width: 100%;
+  max-width: 980px;
+  margin: 0 auto;
+  /* Extra room below the last row so it can scroll clear of the floating
+     AI button on narrow/laptop widths and the hidden mobile footer. */
+  padding-bottom: 84px;
+}
+.stApp [class*="st-key-history_row_"] {
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  flex-wrap: nowrap !important;
+  gap: 10px 12px !important;
+  width: 100% !important;
+  max-width: 100% !important;
+  min-height: 58px;
+  margin: 0 !important;
+  padding: 8px 10px 8px 16px !important;
+  box-sizing: border-box !important;
+  background: hsl(var(--surface)) !important;
+  border: 1px solid hsl(var(--stroke)) !important;
+  border-radius: 12px !important;
+  transition: border-color .16s ease, background .16s ease;
+}
+.stApp [class*="st-key-history_row_"]:hover {
+  border-color: rgba(232, 117, 165, .32) !important;
+}
+.stApp [class*="st-key-history_row_"] > [data-testid="stElementContainer"]:first-child {
+  flex: 1 1 auto !important;
+  width: auto !important;
+  min-width: 0 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+.stApp [class*="st-key-history_row_"] > [data-testid="stElementContainer"] .stMarkdown,
+.stApp [class*="st-key-history_row_"] > [data-testid="stElementContainer"] [data-testid="stMarkdownContainer"] {
+  width: 100%;
+  min-width: 0;
+  margin: 0 !important;
+}
+.stApp [class*="st-key-history_row_"] > [data-testid="stLayoutWrapper"] {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: flex-end !important;
+  flex: 0 0 auto !important;
+  width: auto !important;
+  min-width: 0 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+.stApp .hist-row-name {
+  display: block;
+  width: 100%;
+  margin: 0;
+  color: hsl(var(--text));
+  font-size: 14.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -.005em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Three icon actions aligned on the right side of each row */
+.stApp [class*="st-key-history_actions_"] {
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: center !important;
+  justify-content: flex-end !important;
+  flex-wrap: nowrap !important;
+  gap: 6px !important;
+  flex: 0 0 auto !important;
+  width: auto !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: none !important;
+}
+.stApp [class*="st-key-history_actions_"] > [data-testid="stElementContainer"],
+.stApp [class*="st-key-history_actions_"] > [data-testid="stLayoutWrapper"] {
+  width: auto !important;
+  flex: 0 0 auto !important;
+  margin: 0 !important;
+  min-width: 0 !important;
+}
+.stApp [class*="st-key-history_actions_"] div[data-testid="stButton"] button,
+.stApp [class*="st-key-history_actions_"] div[data-testid="stDownloadButton"] button {
+  width: 42px !important;
+  min-width: 42px !important;
+  height: 42px !important;
+  min-height: 42px !important;
+  padding: 0 !important;
+  border-radius: 10px !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  gap: 0 !important;
+  background: hsl(var(--stroke) / .35) !important;
+  border: 1px solid hsl(var(--stroke)) !important;
+  color: hsl(var(--text)) !important;
+  box-shadow: none !important;
+  filter: none !important;
+  transition: background .15s ease, border-color .15s ease, color .15s ease;
+}
+.stApp [class*="st-key-history_actions_"] div[data-testid="stButton"] button:hover,
+.stApp [class*="st-key-history_actions_"] div[data-testid="stDownloadButton"] button:hover {
+  background: rgba(232, 117, 165, .14) !important;
+  border-color: rgba(232, 117, 165, .55) !important;
+  color: #f6c1d6 !important;
+  filter: none !important;
+}
+.stApp [class*="st-key-history_actions_"] [class*="st-key-delete_"] button:hover {
+  background: rgba(239, 90, 110, .16) !important;
+  border-color: rgba(239, 90, 110, .55) !important;
+  color: #ffb3bf !important;
+}
+.stApp [class*="st-key-history_actions_"] button:focus-visible {
+  outline: 2px solid #f0a9c6 !important;
+  outline-offset: 2px !important;
+}
+.stApp [class*="st-key-history_actions_"] button:disabled {
+  opacity: .42;
+  cursor: not-allowed;
+}
+/* Icon-only buttons: keep the text label available to assistive tech while
+   visually showing only the icon (tooltips come from the help= prop). */
+.stApp [class*="st-key-history_actions_"] button p {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  padding: 0 !important;
+  margin: -1px !important;
+  overflow: hidden !important;
+  clip: rect(0, 0, 0, 0) !important;
+  clip-path: inset(50%) !important;
+  white-space: nowrap !important;
+  border: 0 !important;
+}
+.stApp [class*="st-key-history_actions_"] [data-testid="stIconMaterial"] {
+  font-size: 20px !important;
+  line-height: 1 !important;
+  color: inherit !important;
+}
+
+/* Post-delete status notice */
+.hist-flash {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  max-width: 980px;
+  margin: 0 auto 10px;
+  padding: 10px 14px;
+  box-sizing: border-box;
+  background: rgba(88, 214, 141, .10);
+  border: 1px solid rgba(88, 214, 141, .28);
+  border-radius: 10px;
+}
+.hist-flash strong { color: #8ee5b7; font-size: 12.5px; }
+.hist-flash span { color: hsl(var(--muted)); font-size: 11.5px; line-height: 1.5; }
+
+/* Delete confirmation dialog: align Streamlit's light modal shell with the
+   OncoSense dark surface so text and buttons stay readable. */
+[data-testid="stDialog"] > div {
+  background: hsl(var(--surface)) !important;
+  border: 1px solid hsl(var(--stroke)) !important;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, .55) !important;
+  color: hsl(var(--text)) !important;
+}
+[data-testid="stDialog"] section[role="dialog"] {
+  color: hsl(var(--text)) !important;
+}
+[data-testid="stDialog"] h2,
+[data-testid="stDialog"] h2 p {
+  color: hsl(var(--text)) !important;
+  font-family: inherit;
+}
+[data-testid="stDialog"] h2 p {
+  font-size: 19px !important;
+  font-weight: 700 !important;
+  letter-spacing: -.01em;
+}
+[data-testid="stDialog"] [data-testid="stDialogIcon"] {
+  color: #f0a9c6 !important;
+}
+[data-testid="stDialog"] button[aria-label="Close"] {
+  color: hsl(var(--text)) !important;
+}
+[data-testid="stDialog"] button[aria-label="Close"]:hover {
+  background: hsl(var(--stroke) / .5) !important;
+}
+.hist-confirm-copy {
+  color: hsl(var(--muted));
+  font-size: 13px;
+  line-height: 1.6;
+  margin: 0 0 4px;
+}
+.hist-confirm-copy strong { color: hsl(var(--text)); font-weight: 600; }
+.hist-confirm-warning {
+  margin-top: 10px;
+  padding: 12px 14px;
+  border: 1px solid rgba(232, 117, 165, .28);
+  background: rgba(232, 117, 165, .10);
+  border-radius: 12px;
+  color: #f6cbdc;
+  font-size: 12px;
+  line-height: 1.55;
+}
+.st-key-confirm_delete_cancel button {
+  background: transparent !important;
+  border: 1px solid hsl(var(--stroke)) !important;
+  color: hsl(var(--text)) !important;
+  border-radius: 999px !important;
+}
+.st-key-confirm_delete_ok button {
+  background: linear-gradient(90deg, #ff7a95, #d94a72) !important;
+  color: #fff !important;
+  border: none !important;
+  border-radius: 999px !important;
+}
+
+@media (max-width: 640px) {
+  .stApp .st-key-history_list { gap: 7px !important; }
+  .stApp [class*="st-key-history_row_"] {
+    gap: 8px !important;
+    min-height: 58px;
+    padding: 7px 8px 7px 14px !important;
+  }
+  .stApp .hist-row-name { font-size: 14px; }
+  .stApp [class*="st-key-history_actions_"] { gap: 6px !important; }
+  .stApp [class*="st-key-history_actions_"] div[data-testid="stButton"] button,
+  .stApp [class*="st-key-history_actions_"] div[data-testid="stDownloadButton"] button {
+    width: 44px !important;
+    min-width: 44px !important;
+    height: 44px !important;
+    min-height: 44px !important;
+    border-radius: 12px !important;
+  }
+  .stApp [class*="st-key-history_actions_"] [data-testid="stIconMaterial"] {
+    font-size: 21px !important;
+  }
+}
+
+@media (max-width: 360px) {
+  .stApp [class*="st-key-history_actions_"] { gap: 5px !important; }
+  .stApp .hist-row-name { font-size: 13.5px; }
+}
+</style>
+"""
+
+
+def _esc(value, fallback: str = "Not recorded") -> str:
+    """Escape CSV values before interpolating them into custom HTML."""
+    text = str(value).strip() if value is not None else ""
+    text = " ".join(text.split())
+    return _html.escape(text if text else fallback)
+
+
+def _safe_file_token(value: str, fallback: str = "unknown") -> str:
+    cleaned = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in (value or "").strip())
+    return cleaned.strip("_") or fallback
+
+
+def _clear_history_delete_target() -> None:
+    st.session_state.pop("history_delete_target", None)
+
+
+@st.dialog(
+    "Delete screening record?",
+    width="small",
+    icon=":material/delete_outline:",
+    on_dismiss=_clear_history_delete_target,
 )
+def _confirm_delete_row_dialog() -> None:
+    target = st.session_state.get("history_delete_target") or {}
+    orig_idx = target.get("orig_idx")
+    if orig_idx is None:
+        return
+    patient_name = _esc(target.get("patient_name"), "Unnamed patient")
+    st.markdown(
+        f"""
+        <div class="hist-confirm-copy">
+          This permanently deletes the screening record for <strong>{patient_name}</strong>.
+        </div>
+        <div class="hist-confirm-warning">
+          The saved report, mammogram image and Grad-CAM heatmap for this record will also
+          be removed from this workstation. This action cannot be undone.
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    cancel_col, delete_col = st.columns(2, gap="small")
+    with cancel_col:
+        if st.button("Cancel", key="confirm_delete_cancel", width="stretch"):
+            _clear_history_delete_target()
+            st.rerun()
+    with delete_col:
+        if st.button(
+            "Delete record",
+            key="confirm_delete_ok",
+            icon=":material/delete_outline:",
+            width="stretch",
+        ):
+            delete_screening_history_row(int(orig_idx))
+            _clear_history_delete_target()
+            st.session_state["history_flash"] = (
+                "Screening record deleted",
+                f"Removed the screening record and saved files for {target.get('patient_name') or 'Unnamed patient'}.",
+            )
+            st.rerun()
+
+
+st.markdown(CSS, unsafe_allow_html=True)
+st.markdown(HISTORY_PAGE_CSS, unsafe_allow_html=True)
 st.markdown(
-    """
+    f"""
     <div style="position:fixed; inset:0; z-index:-1; overflow:hidden; pointer-events:none;">
       <div class="hero-glow"></div>
       <div class="hero-grain"></div>
     </div>
+    {desktop_header_html()}
     """,
     unsafe_allow_html=True,
 )
@@ -58,9 +381,7 @@ st.session_state.setdefault("authenticated", False)
 st.session_state.setdefault("doctor_name", "")
 st.session_state.setdefault("doctor_email", "")
 
-if not st.session_state["authenticated"]:
-    if not browser_cookies:
-        st.stop()
+if not st.session_state["authenticated"] and browser_cookies:
     restored = restore_login_from_cookies(browser_cookies)
     if restored:
         st.session_state["authenticated"] = True
@@ -85,6 +406,109 @@ if not st.session_state["authenticated"]:
                 unsafe_allow_html=True,
             )
     st.stop()
+
+# Give the icon-only action buttons clean accessible names without the
+# Material Symbols ligature text, and make their downloads resolve to the real
+# media endpoint even when this page was opened directly at /History.
+st.components.v1.html(
+    r"""
+    <script>
+    (function () {
+      var win;
+      var doc;
+      try {
+        win = window.parent;
+        doc = win.document;
+      } catch (e) {
+        return;
+      }
+      // Streamlit prefixes download URLs with the current page path (e.g.
+      // /History/media/...) when the page is opened directly, which the server
+      // answers with the app shell instead of the file. Download from the real
+      // /media/ endpoint derived from the button's own element data instead.
+      function mediaUrlForButton(btn) {
+        var fkey = null;
+        var keys = Object.keys(btn);
+        for (var k = 0; k < keys.length; k++) {
+          if (keys[k].indexOf('__reactFiber$') === 0) { fkey = keys[k]; break; }
+        }
+        var fiber = fkey ? btn[fkey] : null;
+        var depth = 0;
+        while (fiber && depth < 30) {
+          var props = fiber.memoizedProps;
+          if (props && typeof props === 'object' && props.element &&
+              typeof props.element.url === 'string' &&
+              props.element.url.indexOf('/media/') === 0) {
+            return props.element.url;
+          }
+          fiber = fiber.return;
+          depth++;
+        }
+        return null;
+      }
+      if (!win.__osHistoryDownloadFix) {
+        win.__osHistoryDownloadFix = true;
+        doc.addEventListener('click', function (e) {
+          var btn = e.target && e.target.closest ? e.target.closest('button') : null;
+          if (!btn || btn.disabled) return;
+          if (!btn.closest('[class*="st-key-history_actions_"]')) return;
+          if (!btn.closest('[data-testid="stDownloadButton"]')) return;
+          var raw = mediaUrlForButton(btn);
+          if (!raw) return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+          var base = win.location.pathname.replace(/\/+$/, '');
+          var guard = 0;
+          while (/\/History$/i.test(base) && guard < 3) {
+            base = base.slice(0, -'/History'.length);
+            guard++;
+          }
+          if (base === '/') base = '';
+          var link = doc.createElement('a');
+          link.href = win.location.origin + base + raw;
+          link.download = '';
+          link.style.display = 'none';
+          doc.body.appendChild(link);
+          link.click();
+          link.remove();
+        }, true);
+      }
+      var scheduled = false;
+      function labelHistoryButtons() {
+        var buttons = doc.querySelectorAll('[class*="st-key-history_actions_"] button');
+        buttons.forEach(function (btn) {
+          var labelEl = btn.querySelector('[data-testid="stMarkdownContainer"] p');
+          if (labelEl) {
+            var label = labelEl.textContent.trim();
+            if (label) btn.setAttribute('aria-label', label);
+          }
+          var icon = btn.querySelector('[data-testid="stIconMaterial"]');
+          if (icon) icon.setAttribute('aria-hidden', 'true');
+        });
+        var dialogIcons = doc.querySelectorAll('[data-testid="stDialog"] [data-testid="stIconMaterial"]');
+        dialogIcons.forEach(function (icon) {
+          icon.setAttribute('aria-hidden', 'true');
+        });
+      }
+      function scheduleLabel() {
+        if (scheduled) return;
+        scheduled = true;
+        win.setTimeout(function () {
+          scheduled = false;
+          labelHistoryButtons();
+        }, 30);
+      }
+      labelHistoryButtons();
+      if (doc.body && !win.__osHistoryAriaObserver) {
+        win.__osHistoryAriaObserver = new MutationObserver(scheduleLabel);
+        win.__osHistoryAriaObserver.observe(doc.body, { childList: true, subtree: true });
+      }
+    })();
+    </script>
+    """,
+    height=0,
+)
 
 doctor_name = st.session_state.get("doctor_name") or "Doctor"
 doctor_email = st.session_state.get("doctor_email", "")
@@ -129,239 +553,125 @@ with st.sidebar:
         time.sleep(0.6)
         st.rerun()
 
-st.markdown(
-    """
-    <section class="section section-narrow">
-      <div class="section-header">
-        <h2 class="section-heading">Patient screening<br><em>history.</em></h2>
-        <p class="section-sub">Every mammogram analyzed on this workstation, with the patient's
-        details and the full report generated at the time.</p>
-      </div>
-    </section>
-    """,
-    unsafe_allow_html=True,
-)
-
 raw_rows = read_screening_history()
 indexed_rows = list(reversed(list(enumerate(raw_rows))))  # (original_index, row), newest first
-patient_count = len({r.get("patient_id", "").strip() for r in raw_rows if r.get("patient_id", "").strip()})
 
-col_a, col_b, col_c = st.columns(3)
-with col_a:
+_flash = st.session_state.pop("history_flash", None)
+if _flash:
+    _flash_title, _flash_detail = _flash
     st.markdown(
-        f"""<div class="panel" style="margin-bottom:0;"><div class="summary-row" style="border-top:none;">
-        <span>Patients screened</span><strong>{patient_count}</strong></div></div>""",
+        f'<div class="hist-flash" role="status"><strong>{_esc(_flash_title)}</strong><span>{_esc(_flash_detail)}</span></div>',
         unsafe_allow_html=True,
     )
-with col_b:
-    st.markdown(
-        f"""<div class="panel" style="margin-bottom:0;"><div class="summary-row" style="border-top:none;">
-        <span>Images analyzed</span><strong>{len(raw_rows)}</strong></div></div>""",
-        unsafe_allow_html=True,
-    )
-with col_c:
-    if st.button("Clear screening history", key="clear_history_btn", use_container_width=True):
-        if HISTORY_PATH.exists():
-            HISTORY_PATH.unlink()
-        if REPORTS_DIR.exists():
-            for f in REPORTS_DIR.glob("*.html"):
-                f.unlink()
-        if IMAGES_DIR.exists():
-            for f in IMAGES_DIR.glob("*.png"):
-                f.unlink()
-        st.rerun()
-
-st.markdown("<div style='height:22px;'></div>", unsafe_allow_html=True)
 
 if not raw_rows:
     st.markdown(
         """
         <div class="notice">
           <strong>No screenings logged yet</strong>
-          <span>Analyze a mammogram on the Screening page and it will show up here, with the
-          patient's details and a link back to the full report.</span>
+          <span>Analyze a mammogram on the Screening page and it will show up here.</span>
         </div>
         """,
         unsafe_allow_html=True,
     )
 else:
-    # ---------------------------------------------- Compare scans over time
-    # Group by patient_id so a patient with multiple visits can have their
-    # mammograms viewed side by side, newest alongside oldest.
-    by_patient: dict[str, list[tuple[int, dict]]] = {}
-    for idx, r in enumerate(raw_rows):
-        pid = (r.get("patient_id") or "").strip()
-        if pid:
-            by_patient.setdefault(pid, []).append((idx, r))
-    comparable_patients = {
-        pid: entries for pid, entries in by_patient.items()
-        if len([e for e in entries if (e[1].get("image_path") or "").strip()]) >= 2
-    }
+    with st.container(key="history_list"):
+        for orig_idx, r in indexed_rows:
+            patient_name_raw = (r.get("patient_name") or "").strip()
+            patient_name_display = _esc(patient_name_raw, "Unnamed patient")
+            timestamp_raw = (r.get("timestamp") or "").strip()
+            patient_id_raw = (r.get("patient_id") or "").strip()
+            pid_token = _safe_file_token(patient_id_raw)
+            ts_safe = _safe_file_token(timestamp_raw.replace(":", "").replace(" ", "_"), "record")
 
-    if comparable_patients:
-        with st.expander(f"Compare scans over time ({len(comparable_patients)} patient(s) with multiple visits)"):
-            pid_options = sorted(
-                comparable_patients.keys(),
-                key=lambda pid: comparable_patients[pid][0][1].get("patient_name") or pid,
-            )
-            label_for = {
-                pid: f"{comparable_patients[pid][0][1].get('patient_name') or 'n/a'} (ID {pid})"
-                for pid in pid_options
-            }
-            chosen_pid = st.selectbox(
-                "Patient", pid_options, key="compare_patient",
-                format_func=lambda pid: label_for[pid],
-            )
-            entries = [e for e in comparable_patients[chosen_pid] if (e[1].get("image_path") or "").strip()]
-            entry_labels = [f"{r.get('timestamp', 'n/a')} · {(r.get('predicted_class') or 'n/a').upper()}" for _, r in entries]
-            chosen = st.multiselect(
-                "Scans to compare (defaults to the earliest and latest)",
-                options=list(range(len(entries))),
-                default=[0, len(entries) - 1] if len(entries) > 1 else [0],
-                format_func=lambda i: entry_labels[i],
-                key="compare_scans",
-            )
-            if chosen:
-                compare_cols = st.columns(len(chosen))
-                for col, i in zip(compare_cols, sorted(chosen)):
-                    _, r = entries[i]
-                    with col:
-                        img_file = REPORTS_DIR.parent / r["image_path"]
-                        if img_file.exists():
-                            st.image(str(img_file), use_container_width=True)
-                        pred = (r.get("predicted_class") or "n/a").upper()
-                        tone = "amber" if pred == "MALIGNANT" else "green"
-                        st.markdown(
-                            f"""
-                            <div style="text-align:center; margin-top:6px;">
-                              <div class="eyebrow" style="margin-bottom:4px;">{r.get('timestamp', 'n/a')}</div>
-                              <span class="status {tone}">{pred} &middot; {r.get('malignant_prob', 'n/a')}</span>
-                            </div>
-                            """,
-                            unsafe_allow_html=True,
-                        )
-            else:
-                st.caption("Select at least one scan above to view it.")
-        st.markdown("<div style='height:18px;'></div>", unsafe_allow_html=True)
+            image_path = (r.get("image_path") or "").strip()
+            image_file = (REPORTS_DIR.parent / image_path) if image_path else None
+            has_image = bool(image_file and image_file.exists())
 
-    # --------------------------------------------------------- Record list
-    search = st.text_input(
-        "Search by patient name or ID", key="history_search", placeholder="e.g. Jane Doe or P-00001",
-    )
-    rows = indexed_rows
-    if search.strip():
-        q = search.strip().lower()
-        rows = [
-            (idx, r) for idx, r in rows
-            if q in (r.get("patient_name") or "").lower() or q in (r.get("patient_id") or "").lower()
-        ]
-
-    for orig_idx, r in rows:
-        pred = (r.get("predicted_class") or "").upper()
-        is_malignant = pred == "MALIGNANT"
-        tone = "amber" if is_malignant else "green"
-        patient_name = r.get("patient_name") or "n/a"
-        patient_id = r.get("patient_id") or "n/a"
-        malignant_prob = r.get("malignant_prob") or "n/a"
-        confidence = r.get("confidence") or ""
-        try:
-            confidence_display = f"{float(confidence) * 100:.1f}%"
-        except ValueError:
-            confidence_display = "n/a"
-
-        with st.container(key=f"history_row_{orig_idx}", border=True):
-            header_col, image_col = st.columns([3, 1])
-            with header_col:
-                st.markdown(
-                    f"""
-                    <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:14px; flex-wrap:wrap;">
-                      <div>
-                        <div class="eyebrow" style="margin-bottom:6px;">{r.get('timestamp', '')}</div>
-                        <h3 style="font-size:16px; color:hsl(var(--text)); margin-bottom:2px;">{patient_name}</h3>
-                        <span style="color:hsl(var(--muted)); font-size:12px;">
-                          Patient ID {patient_id} &middot; Age {r.get('age', 'n/a')} &middot;
-                          {r.get('breast_side', 'n/a')} {r.get('view', 'n/a')} &middot; Screened by {r.get('doctor_name', 'n/a')}
-                        </span>
-                      </div>
-                      <span class="status {tone}">{pred or 'N/A'} &middot; {malignant_prob}</span>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-                st.markdown(
-                    f"""
-                    <div class="summary-row"><span>Image file</span><strong>{r.get('filename', 'n/a')}</strong></div>
-                    <div class="summary-row"><span>Confidence</span><strong>{confidence_display}</strong></div>
-                    <div class="summary-row"><span>AI finding</span><strong>{r.get('finding', 'n/a')}</strong></div>
-                    {f'<div class="summary-row"><span>Clinical stage estimate</span><strong>{format_stage_name(r.get("estimated_stage"))}</strong></div>' if (r.get('estimated_stage') or '').strip() else ''}
-                    """,
-                    unsafe_allow_html=True,
-                )
-            with image_col:
-                image_path = (r.get("image_path") or "").strip()
-                image_file = (REPORTS_DIR.parent / image_path) if image_path else None
-                if image_file and image_file.exists():
-                    st.image(str(image_file), caption="Mammogram", use_container_width=True)
-                else:
-                    st.caption("No archived image for this record (legacy entry).")
-
-            with st.expander("Patient details (intake form)"):
-                st.markdown(
-                    f"""
-                    <div class="summary-row" style="border-top:none;"><span>Family history of breast cancer</span><strong>{r.get('family_history', 'n/a')}</strong></div>
-                    <div class="summary-row"><span>Previous breast cancer</span><strong>{r.get('previous_cancer', 'n/a')}</strong></div>
-                    <div class="summary-row"><span>Previous breast biopsy</span><strong>{r.get('previous_biopsy', 'n/a')}</strong></div>
-                    <div class="summary-row"><span>Previous mammogram</span><strong>{r.get('previous_mammogram', 'n/a')}</strong></div>
-                    <div class="summary-row"><span>Previous abnormal mammogram</span><strong>{r.get('previous_abnormal_mammogram', 'n/a')}</strong></div>
-                    <div class="summary-row"><span>Menopausal status</span><strong>{r.get('menopausal_status', 'n/a')}</strong></div>
-                    <div class="summary-row"><span>Breast symptoms</span><strong>{r.get('breast_symptoms', 'n/a')}</strong></div>
-                    <div class="summary-row"><span>Clinical T / N / M</span><strong>{r.get('clinical_t') or 'n/a'} / {r.get('clinical_n') or 'n/a'} / {r.get('clinical_m') or 'n/a'}</strong></div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-
-            if image_file and image_file.exists():
-                gradcam_path = (r.get("gradcam_path") or "").strip()
-                gradcam_file = (REPORTS_DIR.parent / gradcam_path) if gradcam_path else None
-                if gradcam_file and gradcam_file.exists():
-                    with st.expander("Grad-CAM heatmap (model explanation)"):
-                        st.image(str(gradcam_file), use_container_width=True)
-
-            report_path = r.get("report_path") or ""
+            report_path = (r.get("report_path") or "").strip()
             report_file = (REPORTS_DIR.parent / report_path) if report_path else None
-            if report_file and report_file.exists():
-                report_html = report_file.read_text(encoding="utf-8")
-                with st.expander("View report"):
-                    st.components.v1.html(report_html, height=900, scrolling=True)
-            else:
-                st.caption("Report file not found for this entry.")
+            has_report = bool(report_file and report_file.exists())
 
-            ts_safe = r.get("timestamp", "").replace(":", "").replace(" ", "_")
-            col_dl_report, col_dl_image, col_delete = st.columns(3)
-            with col_dl_report:
-                if report_file and report_file.exists():
-                    st.download_button(
-                        "Download report",
-                        data=report_file.read_bytes(),
-                        file_name=f"oncosense_report_{patient_id}_{ts_safe}.html",
-                        mime="text/html",
-                        use_container_width=True,
-                        key=f"dl_report_{orig_idx}",
-                    )
-            with col_dl_image:
-                if image_file and image_file.exists():
-                    st.download_button(
-                        "Download image",
-                        data=image_file.read_bytes(),
-                        file_name=f"oncosense_image_{patient_id}_{ts_safe}.png",
-                        mime="image/png",
-                        use_container_width=True,
-                        key=f"dl_image_{orig_idx}",
-                    )
-            with col_delete:
-                if st.button("Delete this record", key=f"delete_{orig_idx}", use_container_width=True):
-                    delete_screening_history_row(orig_idx)
-                    st.rerun()
+            with st.container(key=f"history_row_{orig_idx}", border=True):
+                st.markdown(
+                    f'<div class="hist-row-name" title="{patient_name_display}">{patient_name_display}</div>',
+                    unsafe_allow_html=True,
+                )
+                with st.container(key=f"history_actions_{orig_idx}"):
+                    # 1) Download image (PNG)
+                    if has_image:
+                        try:
+                            image_bytes = image_file.read_bytes()
+                        except OSError:
+                            image_bytes = None
+                    else:
+                        image_bytes = None
+                    if image_bytes is not None:
+                        st.download_button(
+                            "Download image",
+                            data=image_bytes,
+                            file_name=f"oncosense_image_{pid_token}_{ts_safe}.png",
+                            mime="image/png",
+                            key=f"dl_image_{orig_idx}",
+                            icon=":material/image:",
+                            help="Download image (PNG)",
+                            width="content",
+                        )
+                    else:
+                        st.button(
+                            "Download image",
+                            key=f"dl_image_missing_{orig_idx}",
+                            icon=":material/image:",
+                            help="Image file is not available for this record",
+                            disabled=True,
+                            width="content",
+                        )
+
+                    # 2) Download report (HTML)
+                    if has_report:
+                        try:
+                            report_bytes = report_file.read_bytes()
+                        except OSError:
+                            report_bytes = None
+                    else:
+                        report_bytes = None
+                    if report_bytes is not None:
+                        st.download_button(
+                            "Download report",
+                            data=report_bytes,
+                            file_name=f"oncosense_report_{pid_token}_{ts_safe}.html",
+                            mime="text/html",
+                            key=f"dl_report_{orig_idx}",
+                            icon=":material/download:",
+                            help="Download report (HTML)",
+                            width="content",
+                        )
+                    else:
+                        st.button(
+                            "Download report",
+                            key=f"dl_report_missing_{orig_idx}",
+                            icon=":material/download:",
+                            help="Report file is not available for this record",
+                            disabled=True,
+                            width="content",
+                        )
+
+                    # 3) Delete (with confirmation dialog)
+                    if st.button(
+                        "Delete screening record",
+                        key=f"delete_{orig_idx}",
+                        icon=":material/delete_outline:",
+                        help="Delete screening record",
+                        width="content",
+                    ):
+                        st.session_state["history_delete_target"] = {
+                            "orig_idx": orig_idx,
+                            "patient_name": patient_name_raw or "Unnamed patient",
+                        }
+
+_pending_delete = st.session_state.get("history_delete_target") or {}
+if _pending_delete.get("orig_idx") is not None:
+    _confirm_delete_row_dialog()
 
 st.markdown(
     """

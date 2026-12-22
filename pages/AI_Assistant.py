@@ -32,49 +32,51 @@ sys.path.insert(0, str(_ROOT))
 from oncosense_common import (  # noqa: E402
     CSS,
     ask_breast_health_assistant,
+    inject_spa_navigation,
+    install_page_router,
     is_ai_assistant_configured,
     logo_img_tag,
+    desktop_header_html,
+    render_mobile_navbar,
 )
 
+install_page_router("/AI_Assistant")
+
 st.markdown(CSS, unsafe_allow_html=True)
+inject_spa_navigation()
+render_mobile_navbar("/AI_Assistant")
 # Public page, no clinician sidebar -- same treatment as app.py / Education.py.
 st.markdown(
     """
     <style>
     section[data-testid="stSidebar"] { display: none !important; }
     div[data-testid="stSidebarCollapsedControl"] { display: none !important; }
-    .block-container { padding-top: 2rem !important; padding-bottom: 96px !important; }
+    @media (min-width: 1025px) {
+      .block-container { padding-top: 2rem !important; }
+    }
+    .block-container { padding-bottom: calc(96px + env(safe-area-inset-bottom, 0px)) !important; }
     div[data-testid="stChatInput"] {
         position: fixed !important; bottom: 0 !important; left: 0 !important; right: 0 !important;
         top: auto !important; max-width: 760px; margin: 0 auto; z-index: 9500;
-        background: hsl(var(--bg)); padding: 14px 24px 20px; border-top: 1px solid hsl(var(--stroke));
+        background: hsl(var(--bg));
+        padding: 14px 20px calc(18px + env(safe-area-inset-bottom, 0px)) !important;
+        border-top: 1px solid hsl(var(--stroke));
     }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
-# Minimal brand mark (top-left) + quick links (top-right), mirroring
-# Education.py's header treatment since this page also has no sidebar.
-st.markdown(
-    f"""
-    <div style="position:fixed; top:0; left:24px; z-index:9000;
-                display:flex; align-items:center;">
-      <a href="/" target="_self" aria-label="OncoSense home" style="text-decoration:none; display:flex; align-items:center;">
-        {logo_img_tag(190)}
-      </a>
-    </div>
-    <div style="position:fixed; top:18px; right:24px; z-index:9000; display:flex; gap:10px;">
-      <a class="btn btn-outline" href="/" target="_self" style="padding:9px 18px; font-size:12.5px;">Home</a>
-      <a class="btn btn-outline" href="/Education" target="_self" style="padding:9px 18px; font-size:12.5px;">Education Center</a>
-      <a class="btn btn-primary" href="/Screening" target="_self" style="padding:9px 18px; font-size:12.5px;">Start Screening &rarr;</a>
-    </div>
-    """,
-    unsafe_allow_html=True,
+# Shared fixed desktop header: logo top-left + the page's existing quick links.
+ai_header_html = desktop_header_html(
+    '<a class="btn btn-outline" href="/" target="_self" style="padding:9px 18px; font-size:12.5px;">Home</a>'
+    '<a class="btn btn-outline" href="/Education" target="_self" style="padding:9px 18px; font-size:12.5px;">Education Center</a>'
+    '<a class="btn btn-primary" href="/Screening" target="_self" style="padding:9px 18px; font-size:12.5px;">Start Screening &rarr;</a>'
 )
 
 st.markdown(
-    """
+    f"""
+    {ai_header_html}
     <section class="section section-narrow" style="padding-top:2.4rem;">
       <div class="eyebrow-row"><span class="eyebrow-line"></span><span class="eyebrow">AI Assistant</span></div>
       <h1 class="section-heading" style="font-size:clamp(2.1rem, 4.2vw, 3.2rem);">AI Breast Health<br><em>Assistant.</em></h1>

@@ -30,15 +30,18 @@ sys.path.insert(0, str(_ROOT))
 sys.path.insert(0, str(_ROOT / "src"))
 
 from oncosense_common import (  # noqa: E402
+    AUTH_COOKIE_NAME,
     CONFIG_PATH,
     CSS,
     REPORT_EXPORT_CSS,
     STAGE_LOOKUP,
     clear_login_cookie,
+    desktop_header_html,
     detect_stage_from_image,
     estimate_clinical_stage,
     get_browser_cookies,
     img_to_base64,
+    install_page_router,
     log_screening_history,
     logo_img_tag,
     np_to_base64,
@@ -49,19 +52,28 @@ from oncosense_common import (  # noqa: E402
     set_login_cookie,
 )
 
+install_page_router("/Screening")
+
 st.markdown(CSS, unsafe_allow_html=True)
 st.markdown(
-    '<style>.block-container { padding-top: 2rem !important; }</style>',
+    """
+    <style>
+    @media (min-width: 1025px) {
+      .block-container { padding-top: 2rem !important; }
+    }
+    </style>
+    """,
     unsafe_allow_html=True,
 )
 render_floating_ai_widget()
 
 st.markdown(
-    """
+    f"""
     <div style="position:fixed; inset:0; z-index:-1; overflow:hidden; pointer-events:none;">
       <div class="hero-glow"></div>
       <div class="hero-grain"></div>
     </div>
+    {desktop_header_html()}
     """,
     unsafe_allow_html=True,
 )
@@ -93,8 +105,8 @@ def render_login() -> None:
             with st.form("doctor_login_form", clear_on_submit=False):
                 full_name = st.text_input("Full name", placeholder="Dr. Jane Smith")
                 email = st.text_input("Work email", placeholder="jane.smith@hospital.org")
-                password = st.text_input("Password", type="password", placeholder="••••••••")
-                st.checkbox("Keep me signed in on this device", key="login_remember")
+                password = st.text_input("Password", type="password", placeholder="â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢")
+                st.checkbox("Keep me signed in on this device", value=True, key="login_remember")
                 submitted = st.form_submit_button("Sign in to OncoSense")
             st.markdown(
                 '<div style="text-align:center; margin-top:12px;"><a href="/" target="_self" style="color:hsl(var(--muted)); font-size:12.5px; text-decoration:none;">&larr; Back to Home</a></div>',
@@ -116,6 +128,7 @@ def render_login() -> None:
                         full_name.strip(), email.strip(),
                         remember=st.session_state.get("login_remember", True),
                     )
+                    time.sleep(0.35)
                 st.rerun()
 
 
@@ -138,6 +151,13 @@ if not st.session_state["authenticated"]:
 if not st.session_state["authenticated"]:
     render_login()
     st.stop()
+
+if not (browser_cookies and browser_cookies.get(AUTH_COOKIE_NAME)):
+    set_login_cookie(
+        st.session_state.get("doctor_name", ""),
+        st.session_state.get("doctor_email", ""),
+        remember=True,
+    )
 
 # --------------------------------------------------------------------------
 # Authenticated clinician session: Now load ML, PyTorch, DICOM, and Grad-CAM.
@@ -333,15 +353,52 @@ with st.sidebar:
         st.rerun()
 
 # ------------------------------------------------------------- Main flow --
-with st.spinner("Initializing AI screening model..."):
-    cfg, device, model, cam_engine = load_model_and_config()
-
 # ----------------------------------------------------------------- Screening
 st.markdown('<div id="upload-section"></div>', unsafe_allow_html=True)
 st.markdown(
-    """
-    <section class="section section-narrow">
-      <div class="section-header">
+    f"""
+    <style>
+      .block-container:has(#screening-header) {{ padding-top: 0.75rem !important; }}
+      /* The page emits several zero-height setup blocks before this header
+         (style tags, the page router iframe, the floating assistant), and
+         Streamlit puts a 1rem flex gap around each one. Cancel those gaps so
+         the logo sits at the top of the content area instead of ~160px down,
+         and let the header span the content width so it lines up with the
+         cards below instead of floating in the middle of the page. */
+      #screening-header.section {{
+        max-width: none !important;
+        margin: -9rem 0 0 !important;
+        padding: 0 0 2rem !important;
+      }}
+      #screening-header .section-header {{ margin: 0 !important; }}
+      .screening-header-logo {{ margin: 0 0 18px; display: flex; align-items: center; }}
+      .screening-header-logo img {{ height: 64px !important; width: auto !important; display: block; }}
+      #screening-header .section-heading {{ margin: 0; }}
+      #screening-header .section-sub {{ margin: 14px 0 0; }}
+      @media (min-width: 641px) {{
+        /* When the sidebar is collapsed, Streamlit floats its "expand" button
+           over the top-left corner of the content area; start the header below
+           it instead of letting the button cover the logo. */
+        .stApp:has([data-testid="stExpandSidebarButton"]) #screening-header.section {{
+          padding-top: 44px !important;
+        }}
+      }}
+      @media (max-width: 640px) {{
+        .block-container:has(#screening-header) {{ padding-top: 0 !important; }}
+        /* Phones have no sidebar, so Streamlit floats its "expand" button in
+           the top-left corner. Start the header below it, keep the logo aligned
+           with the heading text, and drop the old 48px indent. */
+        #screening-header.section {{
+          margin: -6rem 0 0 !important;
+          padding: 22px 0 1.5rem !important;
+        }}
+        .screening-header-logo {{ margin: 0 0 8px !important; min-height: 42px; }}
+        .screening-header-logo img {{ height: 44px !important; width: auto !important; }}
+      }}
+    </style>
+    <section id="screening-header" class="section section-narrow">
+      <div class="section-header" style="margin-bottom:0.75rem;">
+        <div class="screening-header-logo">{logo_img_tag(120)}</div>
         <h2 class="section-heading">Analyze a<br><em>mammogram.</em></h2>
         <p class="section-sub">Upload a mammography image (DICOM, PNG, or JPEG) and run the research
         model. The model looks for benign vs. malignant patterns and highlights the region that
@@ -352,8 +409,157 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+# Load the model after the header so the heading renders immediately and the
+# loading spinner cannot push the header down while the weights are read.
+with st.spinner("Initializing AI screening model..."):
+    cfg, device, model, cam_engine = load_model_and_config()
+
+
 with st.container(key="patient_info_card", border=True):
-    st.markdown('<h2 style="margin-bottom:16px;">Patient Information</h2>', unsafe_allow_html=True)
+    st.markdown(
+        """
+        <style>
+          /* Desktop-only polish for the Patient Information form and the
+             Screening Summary (model decision) card. Everything is scoped to
+             min-width: 1025px so tablet and phone layouts keep their current
+             UI exactly as-is. */
+          @media (min-width: 1025px) {
+            /* -------------------- Patient Information -------------------- */
+            .st-key-patient_info_card {
+              padding: 26px 28px !important;
+              gap: 18px !important;
+            }
+            .st-key-patient_info_card h2 {
+              letter-spacing: -.01em;
+              margin: 0 !important;
+              padding: 0 0 14px !important;
+              border-bottom: 1px solid hsl(var(--stroke));
+            }
+            .st-key-patient_info_card [data-testid="stHorizontalBlock"] {
+              gap: 18px !important;
+              padding-top: 16px !important;
+            }
+            .st-key-patient_info_card [data-testid="stColumn"] > [data-testid="stVerticalBlock"] {
+              gap: 14px !important;
+            }
+            .st-key-patient_info_card [data-testid="stWidgetLabel"] {
+              margin: 0 0 6px !important;
+              padding: 0 !important;
+              min-height: 0 !important;
+            }
+            .st-key-patient_info_card [data-testid="stWidgetLabel"] p,
+            .st-key-patient_info_card [data-testid="stWidgetLabel"] span {
+              font-size: 12px !important;
+              font-weight: 600 !important;
+              letter-spacing: .015em;
+              line-height: 1.3 !important;
+              color: hsl(var(--text)) !important;
+              margin: 0 !important;
+            }
+            /* One consistent field shell for text, number and select inputs. */
+            .st-key-patient_info_card [data-testid="stTextInputRootElement"],
+            .st-key-patient_info_card [data-testid="stNumberInputContainer"],
+            .st-key-patient_info_card .stSelectbox .react-aria-ComboBox > div {
+              height: 42px !important;
+              min-height: 42px !important;
+              background: hsl(var(--bg)) !important;
+              border: 1px solid hsl(var(--stroke)) !important;
+              border-radius: 10px !important;
+              box-shadow: none !important;
+              transition: border-color .15s ease, box-shadow .15s ease;
+            }
+            .st-key-patient_info_card [data-testid="stTextInputRootElement"]:focus-within,
+            .st-key-patient_info_card [data-testid="stNumberInputContainer"]:focus-within,
+            .st-key-patient_info_card .stSelectbox .react-aria-ComboBox > div:focus-within {
+              border-color: #e875a5 !important;
+              box-shadow: 0 0 0 2px rgba(232, 117, 165, .22) !important;
+            }
+            .st-key-patient_info_card [data-testid="stTextInputField"],
+            .st-key-patient_info_card [data-testid="stNumberInputField"] {
+              height: 40px !important;
+              background: transparent !important;
+              border: 0 !important;
+              border-radius: 10px !important;
+              padding: 0 12px !important;
+              font-size: 14px !important;
+              color: hsl(var(--text)) !important;
+            }
+            .st-key-patient_info_card [data-testid="stNumberInputContainer"] > div:has([data-testid="stNumberInputStepUp"]) {
+              height: 40px !important;
+              border-left: 1px solid hsl(var(--stroke));
+            }
+            .st-key-patient_info_card [data-testid="stNumberInputStepDown"],
+            .st-key-patient_info_card [data-testid="stNumberInputStepUp"] {
+              height: 40px !important;
+              color: hsl(var(--muted)) !important;
+            }
+            .st-key-patient_info_card [data-testid="stNumberInputStepDown"]:hover,
+            .st-key-patient_info_card [data-testid="stNumberInputStepUp"]:hover {
+              background: hsl(var(--stroke) / .45) !important;
+            }
+            .st-key-patient_info_card .stSelectbox .react-aria-ComboBox input {
+              height: 40px !important;
+              background: transparent !important;
+              padding: 0 8px 0 12px !important;
+              font-size: 14px !important;
+              color: hsl(var(--text)) !important;
+            }
+            .st-key-patient_info_card .stSelectbox .react-aria-ComboBox button {
+              height: 40px !important;
+              background: transparent !important;
+              color: hsl(var(--muted)) !important;
+            }
+            .st-key-patient_info_card .stSelectbox .react-aria-ComboBox button svg {
+              fill: hsl(var(--muted)) !important;
+              color: hsl(var(--muted)) !important;
+            }
+
+            /* --------------- Screening Summary (decision) --------------- */
+            .result-grid .summary-card {
+              padding: 24px 26px !important;
+            }
+            .result-grid .summary-card h2 {
+              letter-spacing: .01em;
+              margin: 0 !important;
+              padding: 0 0 12px !important;
+              border-bottom: 1px solid hsl(var(--stroke));
+            }
+            .result-grid .summary-card .summary-row {
+              display: grid !important;
+              grid-template-columns: minmax(0, 1fr) auto;
+              align-items: baseline;
+              column-gap: 18px;
+              padding: 10px 0 !important;
+              border-top: 1px solid hsl(var(--stroke) / .65) !important;
+              font-size: 12px !important;
+              line-height: 1.45;
+            }
+            .result-grid .summary-card .summary-row:first-of-type {
+              border-top: 0 !important;
+              padding-top: 16px !important;
+            }
+            .result-grid .summary-card .summary-row strong {
+              font-size: 12.5px !important;
+              font-weight: 600 !important;
+              text-align: right !important;
+              font-variant-numeric: tabular-nums;
+              letter-spacing: .005em;
+              min-width: 0;
+              overflow-wrap: anywhere;
+            }
+            .result-grid .summary-card .summary-row strong span {
+              display: block;
+              margin-top: 2px;
+              font-size: 10.5px;
+              font-weight: 400;
+              opacity: .8;
+            }
+          }
+        </style>
+        <h2 style="margin-bottom:16px;">Patient Information</h2>
+        """,
+        unsafe_allow_html=True,
+    )
     col1, col2, col3 = st.columns(3)
     with col1:
         st.text_input("Patient Name", key="patient_name", placeholder="Jane Doe")
@@ -516,7 +722,7 @@ else:
         )
 
         if quality_report.warnings:
-            st.warning("⚠️ **Quality Advisory:** " + " | ".join(quality_report.warnings))
+            st.warning("âš ï¸ **Quality Advisory:** " + " | ".join(quality_report.warnings))
 
         with st.expander("Inspection: Quality Assurance Telemetry & Metrics"):
             for chk in quality_report.checks:
@@ -531,19 +737,10 @@ else:
                     unsafe_allow_html=True,
                 )
 
-        btn_label = "Analyze Mammogram (Proceed Despite Warning) →" if is_warn else "Analyze Mammogram →"
+        btn_label = "Analyze Mammogram (Proceed Despite Warning) â†’" if is_warn else "Analyze Mammogram â†’"
         if st.button(btn_label, key="analyze_btn"):
             st.session_state["analyze_clicked"] = True
             st.rerun()
-        st.markdown(
-            """
-            <div class="disclaimer-footer">
-              <span>&#8505;&#65039;</span>
-              <span><strong>Educational coursework project.</strong> Results are illustrative only, not a diagnosis or medical advice.</span>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
     else:
         # --------------------------------------------------- Analyzing state
         st.markdown(
@@ -569,15 +766,15 @@ else:
 
         # ------------------------------------------------------- Inference
         with st.status("Analyzing mammogram...", expanded=True) as status:
-            st.write("Loading image ✓")
+            st.write("Loading image âœ“")
             time.sleep(0.2)
 
-            st.write("Preprocessing image & analyzing tissue morphology ✓")
+            st.write("Preprocessing image & analyzing tissue morphology âœ“")
             transform = build_transforms(cfg["image_size"], train=False)
             input_tensor = transform(pil_image).unsqueeze(0).to(device)
             time.sleep(0.2)
 
-            st.write(f"Running neural network & computing Grad-CAM ({cfg['model']['arch']}) ✓")
+            st.write(f"Running neural network & computing Grad-CAM ({cfg['model']['arch']}) âœ“")
             cams, probs, pred_idx_auto = cam_engine.generate_all_classes(input_tensor)
             time.sleep(0.2)
 
@@ -593,19 +790,19 @@ else:
             score_percent = round(malignant_prob * 100)
 
             # Stage detection during image analysis (uses malignant CAM for lesion morphometry)
-            st.write("Detecting cancer stage (Stage 0 to 4 analysis) ✓")
+            st.write("Detecting cancer stage (Stage 0 to 4 analysis) âœ“")
             detected_stage_code, stage_metrics = detect_stage_from_image(
                 pil_image, malignant_prob=malignant_prob, cam=cams[1], meta=source_meta
             )
             time.sleep(0.2)
 
-            # Staging is fully automatic — no manual override inputs
+            # Staging is fully automatic â€” no manual override inputs
             clinical_t_entered = "Unknown"
             clinical_n_entered = "Unknown"
             clinical_m_entered = "Unknown"
 
             # If user left TNM as Unknown, detect and populate TNM using AJCC medical staging rules from image morphometry
-            if detected_stage_code and stage_metrics:
+            if detected_stage_code and stage_metrics and is_elevated:
                 clinical_t = stage_metrics.get("clinical_t") if clinical_t_entered == "Unknown" else clinical_t_entered
                 clinical_n = stage_metrics.get("clinical_n") if clinical_n_entered == "Unknown" else clinical_n_entered
                 clinical_m = stage_metrics.get("clinical_m") if clinical_m_entered == "Unknown" else clinical_m_entered
@@ -624,7 +821,7 @@ else:
             clinical_stage_code = estimate_clinical_stage(clinical_t, clinical_n, clinical_m)
 
             # Prioritize detected stage from image analysis if malignant, with clinical TNM fallback/reconciliation
-            estimated_stage = detected_stage_code if detected_stage_code else clinical_stage_code
+            estimated_stage = detected_stage_code if (detected_stage_code and is_elevated) else clinical_stage_code
             if not estimated_stage:
                 estimated_stage = "0"
             stage_label, stage_desc = STAGE_LOOKUP.get(str(estimated_stage), ("Stage 0", ""))
@@ -639,7 +836,7 @@ else:
 
             status.update(label="Analysis complete", state="complete", expanded=False)
 
-        if st.button("← Analyze a different mammogram", key="reanalyze_btn"):
+        if st.button("â† Analyze a different mammogram", key="reanalyze_btn"):
             st.session_state["analyze_clicked"] = False
             st.rerun()
 
@@ -732,7 +929,7 @@ else:
 
               <h3 style="font-size:14px; margin:16px 0 8px; color:hsl(var(--text));">AI Analysis</h3>
               <p style="color:hsl(var(--muted)); font-size:13px; line-height:1.6;">
-                {f"The mammogram appears <strong style='color:hsl(var(--text));'>Suspicious</strong>. The model detected a region with patterns commonly associated with malignant findings -- see the Grad-CAM heatmap below. During image preprocessing, lesion morphometry classified the suspicious lesion as <strong>{stage_label}</strong>." if is_elevated else "The mammogram appears <strong style='color:hsl(var(--text));'>Normal / Benign</strong>. Tissue architecture is within typical limits."}
+                {f"The mammogram appears <strong style='color:hsl(var(--text));'>Suspicious</strong>. The model detected a region with patterns commonly associated with malignant findings &mdash; see the Grad-CAM heatmap below. During image preprocessing, lesion morphometry classified the suspicious lesion as <strong>{stage_label}</strong>." if is_elevated else "The mammogram appears <strong style='color:hsl(var(--text));'>Normal / Benign</strong>. Tissue architecture is within typical limits."}
               </p>
 
               <h3 style="font-size:14px; margin:16px 0 8px; color:hsl(var(--text));">Possible Risk Factors</h3>
@@ -756,90 +953,198 @@ else:
         st.markdown('<div id="explanation-section"></div>', unsafe_allow_html=True)
         st.markdown(
             """
-            <div class="page-header" style="margin-top:22px;">
-              <div class="eyebrow">Explainable AI &mdash; Grad-CAM</div>
-              <h2 class="section-heading" style="font-size:22px;">ResNet18 Feature<br>Attribution &amp; <em>Interpretability.</em></h2>
-              <p class="section-sub">Visualizing gradient-weighted activation maps to evaluate which mammographic tissue regions influenced ResNet18's prediction.</p>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
+            <style>
+              /* ---------------- Explainable AI / Grad-CAM (page-scoped) */
+              .xai-header { margin: 22px 0 14px; }
+              .xai-header .section-sub { max-width: 700px; }
+              .xai-meta { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 14px; }
+              .xai-meta span {
+                font-size: 10.5px; font-weight: 600; letter-spacing: .05em; text-transform: uppercase;
+                color: hsl(var(--muted)); background: hsl(var(--stroke) / .35);
+                border: 1px solid hsl(var(--stroke)); border-radius: 999px; padding: 4px 10px;
+              }
 
-        st.markdown(
-            """
-            <div style="background:hsl(var(--surface)); border:1px solid hsl(var(--border)); border-radius:12px; padding:14px 18px 8px; margin-bottom:16px;">
-              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
-                <strong style="color:hsl(var(--text)); font-size:13px; text-transform:uppercase; letter-spacing:0.04em;">Attribution &amp; Heatmap Controls</strong>
-                <span style="font-size:11.5px; color:hsl(var(--muted));">Interactive colormaps, opacity &amp; class target</span>
+              .xai-legend {
+                display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px;
+                margin: 0 0 16px; color: hsl(var(--muted)); font-size: 11px;
+              }
+              .xai-legend-title {
+                font-size: 10px; font-weight: 700; letter-spacing: .1em; text-transform: uppercase;
+                color: hsl(var(--text));
+              }
+              .xai-legend-item { display: inline-flex; align-items: center; gap: 6px; }
+              .xai-swatch { display: inline-block; width: 22px; height: 7px; border-radius: 999px; }
+              .xai-swatch.low { background: linear-gradient(90deg, #30123b, #3b4cc0); }
+              .xai-swatch.mid { background: linear-gradient(90deg, #1ae4b6, #f2c14e); }
+              .xai-swatch.high { background: linear-gradient(90deg, #f2c14e, #e8483f); }
+
+              .st-key-xai_controls {
+                padding: 16px 20px 2px !important; border-radius: 16px !important; margin-bottom: 18px !important;
+              }
+              .xai-controls-head { margin-bottom: 12px; }
+              .xai-controls-title {
+                display: block; font-size: 12px; font-weight: 700; letter-spacing: .08em;
+                text-transform: uppercase; color: hsl(var(--text));
+              }
+              .xai-controls-head p { margin: 4px 0 0; font-size: 12px; line-height: 1.55; color: hsl(var(--muted)); }
+
+              .xai-panel-head {
+                display: flex; align-items: flex-start; justify-content: space-between;
+                gap: 10px; margin-bottom: 14px;
+              }
+              .xai-panel-head h2 { margin: 0; }
+              .xai-kicker {
+                display: block; margin-bottom: 3px; font-size: 10px; font-weight: 700;
+                letter-spacing: .12em; text-transform: uppercase; color: hsl(var(--muted));
+              }
+              .xai-tag {
+                flex-shrink: 0; padding: 4px 10px; border-radius: 999px; border: 1px solid hsl(var(--stroke));
+                background: hsl(var(--stroke) / .4); color: hsl(var(--muted));
+                font-size: 10.5px; font-weight: 600; white-space: nowrap;
+              }
+
+              .xai-figure { margin: 0 0 12px; }
+              .xai-figure img { display: block; width: 100%; border-radius: 12px; border: 1px solid hsl(var(--stroke)); }
+              .xai-read { display: flex; flex-wrap: wrap; gap: 6px 14px; color: hsl(var(--muted)); font-size: 10.5px; }
+              .xai-read span { display: inline-flex; align-items: center; gap: 6px; }
+              .xai-note { margin: 12px 0 0; font-size: 11.5px; line-height: 1.6; color: hsl(var(--muted)); }
+              .xai-note strong { color: hsl(var(--text)); }
+              .xai-threshold {
+                margin-top: 16px; padding-top: 14px; border-top: 1px solid hsl(var(--stroke));
+                font-size: 11px; line-height: 1.55; color: hsl(var(--muted));
+              }
+              .xai-disclaimer {
+                max-width: 720px; margin-top: 14px; font-size: 11.5px; line-height: 1.6; color: hsl(var(--muted));
+              }
+
+              @media (max-width: 640px) {
+                .xai-header { margin: 18px 0 12px; }
+                .xai-header .section-heading { font-size: 1.65rem !important; }
+                .xai-header .section-sub { margin-top: 10px; font-size: 12.5px !important; line-height: 1.55 !important; }
+                .xai-meta { gap: 5px; margin-top: 10px; }
+                .xai-meta span { font-size: 9.5px; padding: 3px 8px; }
+                .xai-legend { gap: 6px 10px; margin-bottom: 12px; font-size: 10px; }
+                .xai-swatch { width: 16px; height: 6px; }
+                .st-key-xai_controls { padding: 14px 14px 0 !important; border-radius: 14px !important; margin-bottom: 14px !important; }
+                .st-key-xai_controls [data-testid="stWidgetLabel"] p { font-size: 12.5px !important; }
+                .xai-controls-head { margin-bottom: 6px; }
+                .xai-controls-head p { font-size: 11.5px; }
+                .xai-panel-head { margin-bottom: 10px; }
+                .xai-panel-head h2 { font-size: 15px !important; }
+                .xai-tag { font-size: 9.5px; padding: 3px 8px; }
+                .xai-figure img { border-radius: 10px; }
+                .xai-read { gap: 5px 10px; font-size: 10px; }
+                .xai-note, .xai-threshold, .xai-disclaimer { font-size: 11px; }
+                .xai-note { margin-top: 10px; }
+                .xai-threshold { margin-top: 12px; padding-top: 10px; }
+              }
+
+              @media (max-width: 420px) {
+                .xai-legend {
+                  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+                  gap: 6px 8px;
+                }
+                .xai-legend-title { grid-column: 1 / -1; }
+                .xai-legend-item { min-width: 0; white-space: nowrap; font-size: 9.5px; }
+              }
+            </style>
+            <div class="page-header xai-header">
+              <div class="eyebrow">Explainable AI &middot; Grad-CAM</div>
+              <h2 class="section-heading">See what the model<br><em>looked at.</em></h2>
+              <p class="section-sub">Grad-CAM highlights the parts of the mammogram that most influenced this
+              prediction. Warmer colors mean stronger influence, so you can check whether the model focused
+              on breast tissue rather than labels, scan borders, or background.</p>
+              <div class="xai-meta">
+                <span>ResNet18</span>
+                <span>Gradient-weighted class activation map</span>
               </div>
             </div>
+            <div class="xai-legend">
+              <span class="xai-legend-title">Attention level</span>
+              <span class="xai-legend-item"><i class="xai-swatch low"></i>Low / background</span>
+              <span class="xai-legend-item"><i class="xai-swatch mid"></i>Moderate</span>
+              <span class="xai-legend-item"><i class="xai-swatch high"></i>Strong</span>
+            </div>
             """,
             unsafe_allow_html=True,
         )
 
-        ctrl_col1, ctrl_col2, ctrl_col3, ctrl_col4 = st.columns([1.3, 1.0, 1.0, 1.0])
-        with ctrl_col1:
-            target_choice = st.selectbox(
-                "Attribution Target Class",
-                options=[
-                    f"ResNet18 Prediction ({pred_label.capitalize()})",
-                    "Malignant Suspicion Evidence (Class 1)",
-                    "Benign / Normal Evidence (Class 0)",
-                ],
-                index=0,
-                key="gradcam_target_choice",
-                help="Select which class prediction to explain. 'ResNet18 Prediction' explains the actual decision reached by the model.",
-            )
-        with ctrl_col2:
-            colormap_choice = st.selectbox(
-                "Colormap",
-                options=["Turbo (Perceptual)", "Jet (Classic)", "Viridis", "Inferno", "Magma"],
-                index=0,
-                key="gradcam_colormap_choice",
-                help="Scientific colormap used to render activation intensity.",
-            )
-        with ctrl_col3:
-            alpha_val = st.slider(
-                "Heatmap Opacity (α)",
-                min_value=0.10,
-                max_value=0.90,
-                value=0.45,
-                step=0.05,
-                key="gradcam_alpha_slider",
-                help="Transparency blending factor between original mammogram and heatmap.",
-            )
-        with ctrl_col4:
-            saliency_thresh = st.slider(
-                "Noise Cutoff Threshold",
-                min_value=0.00,
-                max_value=0.70,
-                value=0.15,
-                step=0.05,
-                key="gradcam_thresh_slider",
-                help="Suppresses background gradient noise below this threshold.",
+        with st.container(key="xai_controls", border=True):
+            st.markdown(
+                """
+                <div class="xai-controls-head">
+                  <span class="xai-controls-title">Customize the heatmap</span>
+                  <p>These settings only change how the explanation is drawn &mdash; the prediction itself stays the same.</p>
+                </div>
+                """,
+                unsafe_allow_html=True,
             )
 
-        anno_col1, anno_col2 = st.columns(2)
-        with anno_col1:
-            show_bbox_opt = st.checkbox("Highlight Peak Saliency Bounding Box", value=True, key="gradcam_bbox_cb")
-        with anno_col2:
-            show_crosshair_opt = st.checkbox("Mark Peak Saliency Centroid Crosshair", value=True, key="gradcam_cross_cb")
+            ctrl_col1, ctrl_col2 = st.columns(2)
+            with ctrl_col1:
+                target_choice = st.selectbox(
+                    "Explanation target",
+                    options=[
+                        f"Predicted class ({pred_label.capitalize()})",
+                        "Malignant evidence",
+                        "Benign evidence",
+                    ],
+                    index=0,
+                    key="gradcam_target_choice",
+                    help="Choose which class the heatmap explains. The predicted class shows why the model reached this result.",
+                )
+            with ctrl_col2:
+                colormap_choice = st.selectbox(
+                    "Color scale",
+                    options=["Turbo", "Jet", "Viridis", "Inferno", "Magma"],
+                    index=0,
+                    key="gradcam_colormap_choice",
+                    help="Palette used to draw activation intensity. Turbo makes strong and weak regions easiest to tell apart.",
+                )
+
+            ctrl_col3, ctrl_col4 = st.columns(2)
+            with ctrl_col3:
+                alpha_val = st.slider(
+                    "Heatmap opacity",
+                    min_value=0.10,
+                    max_value=0.90,
+                    value=0.45,
+                    step=0.05,
+                    key="gradcam_alpha_slider",
+                    help="How strongly the color overlay blends over the original mammogram.",
+                )
+            with ctrl_col4:
+                saliency_thresh = st.slider(
+                    "Hide weak signals",
+                    min_value=0.00,
+                    max_value=0.70,
+                    value=0.15,
+                    step=0.05,
+                    key="gradcam_thresh_slider",
+                    help="Suppresses faint background activation below this level so the main hot spots stand out.",
+                )
+
+            anno_col1, anno_col2 = st.columns(2)
+            with anno_col1:
+                show_bbox_opt = st.checkbox("Show peak attention box", value=True, key="gradcam_bbox_cb")
+            with anno_col2:
+                show_crosshair_opt = st.checkbox("Mark peak attention point", value=True, key="gradcam_cross_cb")
 
         # Select the active CAM based on user selection
-        if "Malignant" in target_choice:
+        if target_choice == "Malignant evidence":
             active_cam = cams[1]
-            active_label = "Malignant (Class 1)"
+            active_label = "Malignant evidence"
             active_class_idx = 1
-        elif "Benign" in target_choice:
+        elif target_choice == "Benign evidence":
             active_cam = cams[0]
-            active_label = "Benign (Class 0)"
+            active_label = "Benign evidence"
             active_class_idx = 0
         else:
             active_cam = cams[pred_idx]
-            active_label = f"ResNet18 Prediction ({pred_label.capitalize()})"
+            active_label = f"Predicted class ({pred_label.capitalize()})"
             active_class_idx = pred_idx
 
-        cmap_name = colormap_choice.split()[0].lower()
+        cmap_name = colormap_choice.lower()
 
         # Generate the overlays
         active_overlay = overlay_heatmap(
@@ -859,40 +1164,79 @@ else:
 
         st.markdown(
             f"""
-            <div class="explanation-layout">
-              <div class="panel image-panel">
-                <img src="data:image/png;base64,{img_b64}" alt="Grad-CAM heatmap over mammogram indicating regions that influenced ResNet18's prediction" />
-                <div class="image-caption">
-                  <span><span class="legend-dot"></span>Model attention region (Grad-CAM)</span>
+            <div class="explanation-layout xai-layout">
+              <div class="panel image-panel xai-image-panel">
+                <div class="xai-panel-head">
+                  <div>
+                    <span class="xai-kicker">Attention heatmap</span>
+                    <h2>Where the model focused</h2>
+                  </div>
+                  <span class="xai-tag">{active_label}</span>
                 </div>
+                <figure class="xai-figure">
+                  <img src="data:image/png;base64,{img_b64}" alt="Grad-CAM heatmap over the mammogram showing regions that influenced the ResNet18 prediction" />
+                </figure>
+                <div class="xai-read">
+                  <span><i class="xai-swatch high"></i>Strong influence</span>
+                  <span><i class="xai-swatch mid"></i>Moderate</span>
+                  <span><i class="xai-swatch low"></i>Low / background</span>
+                </div>
+                <p class="xai-note">Warm areas contributed most to the <strong>{active_label.lower()}</strong>.
+                Confirm they sit inside breast tissue and line up with the visible lesion or finding.</p>
               </div>
-              <div class="panel factors-panel">
-                <h2>Class Probabilities</h2>
-                <p class="panel-intro">Softmax output of the model's final layer for this image.</p>
+              <div class="panel factors-panel xai-probs">
+                <div class="xai-panel-head">
+                  <div>
+                    <span class="xai-kicker">Model output</span>
+                    <h2>Class probabilities</h2>
+                  </div>
+                  <span class="xai-tag">{'Above' if malignant_prob >= threshold else 'Below'} threshold</span>
+                </div>
+                <p class="panel-intro">How strongly the model leaned toward each class for this image. The higher bar becomes the prediction.</p>
                 <div class="factor">
-                  <div><strong>Malignant</strong><span>{'Above' if malignant_prob >= threshold else 'Below'} decision threshold ({threshold:.2f})</span></div>
+                  <div><strong>Malignant</strong><span>Probability of a suspicious finding</span></div>
                   <div class="factor-meter"><i style="width:{malignant_prob*100:.1f}%; background:#e875a5;"></i></div>
                   <b>{malignant_prob*100:.1f}%</b>
                 </div>
                 <div class="factor">
-                  <div><strong>Benign</strong><span>Remaining softmax mass</span></div>
+                  <div><strong>Benign</strong><span>Probability of benign / normal tissue</span></div>
                   <div class="factor-meter"><i style="width:{benign_prob*100:.1f}%; background:#78bfbb;"></i></div>
                   <b>{benign_prob*100:.1f}%</b>
                 </div>
+                <div class="xai-threshold">Decision threshold set at <strong>{threshold:.2f}</strong>.
+                Scores at or above this value are reported as suspicious for malignancy.</div>
               </div>
             </div>
-            <p style="color:hsl(var(--muted)); font-size:11.5px; line-height:1.6; margin-top:14px;">
-              Model visualizations are intended to help understand model behavior and should not be
-              interpreted as clinical evidence.
-            </p>
+            <p class="xai-disclaimer">This heatmap explains how the research model reached its prediction.
+            It does not confirm or rule out cancer and must be reviewed alongside the original mammogram
+            and the patient's clinical findings.</p>
             """,
             unsafe_allow_html=True,
         )
 
-        with st.expander("Input image side-by-side (preprocessed vs. heatmap)"):
+        with st.expander("How to read this heatmap"):
+            st.markdown(
+                """
+                - **Warm colors (yellow, orange, red)** mark the tissue regions that pushed the
+                  prediction the most. **Cool colors (blue, green)** had little influence.
+                - **Check the location.** Attention should sit inside the breast tissue and overlap
+                  the visible lesion or density, not the image label, scanner border, or empty background.
+                - **Use the controls to compare.** Switch the explanation target between malignant and
+                  benign evidence, or fade the overlay, to see whether the highlighted area stays stable.
+                - **The prediction does not change.** Opacity, color scale, and noise cutoff only affect
+                  how the explanation is drawn.
+                """
+            )
+
+        with st.expander("Compare with the original image"):
+            st.markdown(
+                '<p style="color:hsl(var(--muted)); font-size:12px; margin:0 0 8px;">'
+                'Review the preprocessed mammogram beside the heatmap overlay.</p>',
+                unsafe_allow_html=True,
+            )
             col1, col2 = st.columns(2)
             with col1:
-                st.image(orig_img_arr, caption="Input (preprocessed)", use_container_width=True)
+                st.image(orig_img_arr, caption="Preprocessed mammogram", use_container_width=True)
             with col2:
                 st.image(active_overlay, caption="Grad-CAM overlay", use_container_width=True)
 
@@ -902,86 +1246,389 @@ else:
             """
             <div class="page-header" style="margin-top:22px;">
               <div class="eyebrow">Report</div>
-              <h2 class="section-heading" style="font-size:22px;">Your analysis,<br><em>documented.</em></h2>
+              <h2 class="section-heading" style="font-size:22px;">Screening summary,<br><em>ready to share.</em></h2>
+              <p class="section-sub">A concise, print-ready record of this research screening &mdash; patient details,
+              model result, and the Grad-CAM explanation.</p>
             </div>
             """,
             unsafe_allow_html=True,
         )
 
+        report_dt = datetime.datetime.now()
+        report_id = f"OS-{report_dt.strftime('%y%m%d-%H%M%S')}"
+        report_date = report_dt.strftime("%d %b %Y")
+        report_time = report_dt.strftime("%H:%M")
+
+        stage_value = stage_label
+        tnm_value = f"{clinical_t} / {clinical_n} / {clinical_m}"
+        if is_elevated:
+            stage_note = (
+                "Illustrative morphometric estimate, not a confirmed clinical stage. "
+                + (stage_desc or "Estimated from image morphometry and AJCC clinical criteria.")
+            )
+        else:
+            stage_note = (
+                f"{stage_label} ({clinical_t} {clinical_n} {clinical_m}) reflects a benign screen: "
+                "no invasive tumor, lymph node involvement, or metastasis was detected."
+            )
+
+        orig_b64 = np_to_base64(orig_img_arr)
+
+        report_sheet_css = """
+        .rpt-report {
+          position: relative; box-sizing: border-box; max-width: 860px; margin: 0 auto; padding: 36px 40px 30px;
+          background: #ffffff; color: #162a33; border: 1px solid #e3ebeb; border-radius: 14px;
+          font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+          font-size: 12.5px; line-height: 1.55; overflow: hidden;
+          box-shadow: 0 18px 44px rgba(19, 40, 45, 0.10);
+        }
+        .rpt-report *, .rpt-report *::before, .rpt-report *::after { box-sizing: border-box; }
+        .rpt-report .rpt-accent {
+          position: absolute; top: 0; left: 0; right: 0; height: 5px;
+          background: linear-gradient(90deg, #C9578B, #E875A5, #F6A6C1);
+        }
+        .rpt-report .rpt-head {
+          display: flex; align-items: flex-start; justify-content: space-between; gap: 24px;
+          padding-bottom: 20px; border-bottom: 1px solid #e3ebeb;
+        }
+        .rpt-report .rpt-brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+        .rpt-report .rpt-brand img { display: block; flex-shrink: 0; }
+        .rpt-report .rpt-brand-name {
+          font-size: 16px; font-weight: 800; letter-spacing: .07em; text-transform: uppercase; color: #162a33;
+        }
+        .rpt-report .rpt-brand-tag {
+          margin-top: 2px; font-size: 9px; letter-spacing: .12em; text-transform: uppercase; color: #7c8c90;
+        }
+        .rpt-report .rpt-head-meta { text-align: right; flex-shrink: 0; }
+        .rpt-report .rpt-kicker {
+          display: block; font-size: 9px; font-weight: 700; letter-spacing: .18em;
+          text-transform: uppercase; color: #c9578b;
+        }
+        .rpt-report .rpt-meta-line { display: block; margin-top: 4px; font-size: 10.5px; color: #7c8c90; }
+
+        .rpt-report .rpt-title-row {
+          display: flex; align-items: flex-end; justify-content: space-between; gap: 24px;
+          padding: 26px 0 4px; flex-wrap: wrap;
+        }
+        .rpt-report h2.rpt-title {
+          margin: 0; font-family: Georgia, "Times New Roman", serif; font-weight: 400;
+          font-size: 35px; line-height: 1.06; letter-spacing: -0.01em; color: #162a33;
+        }
+        .rpt-report h2.rpt-title em { font-style: italic; color: #c9578b; }
+        .rpt-report .rpt-title-sub { margin: 9px 0 0; font-size: 10.5px; color: #7c8c90; }
+        .rpt-report .rpt-title-meta { display: flex; gap: 24px; flex-wrap: wrap; }
+        .rpt-report .rpt-title-meta div { display: flex; flex-direction: column; gap: 2px; }
+        .rpt-report .rpt-title-meta span {
+          font-size: 8px; letter-spacing: .14em; text-transform: uppercase; color: #8a9a9e; font-weight: 700;
+        }
+        .rpt-report .rpt-title-meta strong { font-size: 11px; color: #243b43; }
+
+        .rpt-report .rpt-status {
+          display: flex; align-items: center; justify-content: space-between; gap: 18px;
+          margin: 20px 0 0; padding: 16px 18px; border-radius: 10px;
+          border: 1px solid #e3ebeb; background: #f7fafa; flex-wrap: wrap;
+        }
+        .rpt-report .rpt-status--elevated { background: #fff8ec; border-color: #f0dfba; border-left: 4px solid #d99a2b; }
+        .rpt-report .rpt-status--low { background: #edf8f3; border-color: #c9ead9; border-left: 4px solid #2f9b78; }
+        .rpt-report .rpt-status-label {
+          display: block; margin-bottom: 4px; font-size: 8.5px; font-weight: 700;
+          letter-spacing: .16em; text-transform: uppercase; color: #8a9a9e;
+        }
+        .rpt-report .rpt-status strong {
+          display: block; font-family: Georgia, "Times New Roman", serif; font-weight: 400; font-size: 20px;
+        }
+        .rpt-report .rpt-status--elevated strong { color: #7a5a1c; }
+        .rpt-report .rpt-status--low strong { color: #1c5e4b; }
+        .rpt-report .rpt-status p { margin: 5px 0 0; font-size: 10.5px; }
+        .rpt-report .rpt-status--elevated p { color: #8a744a; }
+        .rpt-report .rpt-status--low p { color: #3f7d6b; }
+        .rpt-report .rpt-gauge { flex-shrink: 0; text-align: center; min-width: 100px; }
+        .rpt-report .rpt-gauge b {
+          display: block; font-family: Georgia, "Times New Roman", serif; font-weight: 400;
+          font-size: 34px; line-height: 1; color: #a4651a;
+        }
+        .rpt-report .rpt-status--low .rpt-gauge b { color: #1c6b58; }
+        .rpt-report .rpt-gauge span {
+          display: block; margin-top: 3px; font-size: 8px; letter-spacing: .1em;
+          text-transform: uppercase; color: #8a9a9e;
+        }
+
+        .rpt-report .rpt-columns { display: grid; grid-template-columns: 1.05fr 0.95fr; gap: 28px; }
+        .rpt-report .rpt-section { margin-top: 24px; }
+        .rpt-report .rpt-section-head {
+          display: flex; align-items: baseline; gap: 10px; margin-bottom: 12px;
+          padding-bottom: 8px; border-bottom: 1px solid #e3ebeb;
+        }
+        .rpt-report .rpt-num { font-family: Georgia, "Times New Roman", serif; font-size: 11px; color: #c9578b; }
+        .rpt-report h3 {
+          margin: 0; font-size: 10.5px; font-weight: 800; letter-spacing: .13em;
+          text-transform: uppercase; color: #243b43;
+        }
+        .rpt-report .rpt-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px 14px; }
+        .rpt-report .rpt-columns .rpt-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        .rpt-report .rpt-field { padding-top: 8px; border-top: 1px solid #eef3f3; min-width: 0; }
+        .rpt-report .rpt-field span {
+          display: block; margin-bottom: 2px; font-size: 8px; font-weight: 700;
+          letter-spacing: .1em; text-transform: uppercase; color: #8a9a9e;
+        }
+        .rpt-report .rpt-field strong {
+          display: block; font-size: 12px; font-weight: 600; color: #1c2f36; overflow-wrap: anywhere;
+        }
+
+        .rpt-report .rpt-result { display: grid; grid-template-columns: 1.1fr 0.9fr; gap: 24px; align-items: start; }
+        .rpt-report .rpt-label {
+          display: block; font-size: 8px; font-weight: 700; letter-spacing: .14em;
+          text-transform: uppercase; color: #8a9a9e;
+        }
+        .rpt-report .rpt-prediction {
+          margin: 3px 0 14px; font-family: Georgia, "Times New Roman", serif; font-size: 32px; line-height: 1;
+        }
+        .rpt-report .rpt-prediction--elevated { color: #a4651a; }
+        .rpt-report .rpt-prediction--low { color: #1c6b58; }
+        .rpt-report .rpt-prob {
+          display: grid; grid-template-columns: 66px minmax(0, 1fr) 46px; align-items: center;
+          gap: 8px; margin-top: 9px; font-size: 10px; color: #5d6f73;
+        }
+        .rpt-report .rpt-prob-track { height: 7px; border-radius: 99px; background: #eef3f3; overflow: hidden; }
+        .rpt-report .rpt-prob-track i { display: block; height: 100%; border-radius: 99px; }
+        .rpt-report .rpt-prob b { text-align: right; font-size: 10.5px; color: #1c2f36; }
+        .rpt-report .rpt-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+        .rpt-report .rpt-metric { padding: 9px 11px; border: 1px solid #e7eeee; border-radius: 8px; background: #f6f9f9; }
+        .rpt-report .rpt-metric span {
+          display: block; font-size: 8px; letter-spacing: .1em; text-transform: uppercase; color: #8a9a9e;
+        }
+        .rpt-report .rpt-metric strong {
+          display: block; margin-top: 2px; font-size: 12.5px; color: #1c2f36; overflow-wrap: anywhere;
+        }
+        .rpt-report .rpt-note { margin: 10px 0 0; font-size: 10.5px; line-height: 1.6; color: #74868a; }
+
+        .rpt-report .rpt-figures { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+        .rpt-report .rpt-figure {
+          margin: 0; border: 1px solid #e3ebeb; border-radius: 10px; overflow: hidden; background: #101820;
+        }
+        .rpt-report .rpt-figure img { display: block; width: 100%; height: auto; }
+        .rpt-report .rpt-figure figcaption {
+          display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+          padding: 8px 10px; background: #f7fafa; border-top: 1px solid #e3ebeb;
+        }
+        .rpt-report .rpt-figure figcaption b {
+          font-size: 9px; letter-spacing: .09em; text-transform: uppercase; color: #243b43;
+        }
+        .rpt-report .rpt-figure figcaption span { font-size: 9px; color: #87979b; }
+
+        .rpt-report .rpt-body { margin: 0; font-size: 11.5px; line-height: 1.65; color: #42575d; }
+        .rpt-report .rpt-rec {
+          margin-top: 12px; padding: 12px 14px; border-left: 3px solid #c9578b;
+          border-radius: 0 8px 8px 0; background: #fdf5f8;
+        }
+        .rpt-report .rpt-rec-label {
+          display: block; margin-bottom: 3px; font-size: 8px; font-weight: 700;
+          letter-spacing: .14em; text-transform: uppercase; color: #a34a72;
+        }
+        .rpt-report .rpt-rec p { margin: 0; font-size: 11px; line-height: 1.6; color: #5b6b70; }
+
+        .rpt-report .rpt-foot {
+          display: flex; align-items: flex-start; justify-content: space-between; gap: 24px;
+          margin-top: 28px; padding-top: 16px; border-top: 1px solid #e3ebeb; flex-wrap: wrap;
+        }
+        .rpt-report .rpt-sign span {
+          display: block; font-size: 8px; font-weight: 700; letter-spacing: .12em;
+          text-transform: uppercase; color: #8a9a9e;
+        }
+        .rpt-report .rpt-sign strong {
+          display: block; margin-top: 2px; font-family: Georgia, "Times New Roman", serif;
+          font-size: 15px; font-weight: 400; color: #1c2f36;
+        }
+        .rpt-report .rpt-sign .rpt-sign-date { margin-top: 8px; font-size: 9.5px; letter-spacing: 0; text-transform: none; color: #8a9a9e; }
+        .rpt-report .rpt-foot-note { max-width: 430px; margin: 0; font-size: 9px; line-height: 1.6; color: #8a9a9e; text-align: right; }
+
+        /* In-app Streamlit forces heading/paragraph colors; re-assert the sheet palette. */
+        .stApp .rpt-report p, .stApp .rpt-report h2, .stApp .rpt-report h3 { color: #5d6f73 !important; }
+        .stApp .rpt-report h2.rpt-title { color: #162a33 !important; }
+        .stApp .rpt-report h2.rpt-title em { color: #c9578b !important; }
+        .stApp .rpt-report h3 { color: #243b43 !important; }
+        .stApp .rpt-report .rpt-status p { color: #8a744a !important; }
+        .stApp .rpt-report .rpt-status--low p { color: #3f7d6b !important; }
+        .stApp .rpt-report .rpt-body { color: #42575d !important; }
+        .stApp .rpt-report .rpt-rec p { color: #5b6b70 !important; }
+        .stApp .rpt-report .rpt-note { color: #74868a !important; }
+        .stApp .rpt-report .rpt-foot-note { color: #8a9a9e !important; }
+        .stApp .rpt-report h3 { padding: 0 !important; }
+        .stApp .rpt-report .rpt-foot { visibility: visible !important; }
+
+        @media (max-width: 720px) {
+          .rpt-report { padding: 26px 18px 22px; border-radius: 12px; }
+          .rpt-report .rpt-head { flex-direction: column; gap: 12px; }
+          .rpt-report .rpt-head-meta { text-align: left; }
+          .rpt-report .rpt-title-row { padding-top: 18px; gap: 14px; align-items: flex-start; }
+          .rpt-report h2.rpt-title { font-size: 28px; }
+          .rpt-report .rpt-title-meta { gap: 18px; }
+          .rpt-report .rpt-status { padding: 14px; gap: 12px; }
+          .rpt-report .rpt-status strong { font-size: 18px; }
+          .rpt-report .rpt-gauge { text-align: left; }
+          .rpt-report .rpt-gauge b { font-size: 28px; }
+          .rpt-report .rpt-columns { grid-template-columns: 1fr; gap: 0; }
+          .rpt-report .rpt-result { grid-template-columns: 1fr; gap: 16px; }
+          /* Keep the mammogram and Grad-CAM figures in one row on phones: the
+             sheet is narrow, so scale them down instead of stacking them into
+             two nearly full-width blocks. minmax(0, 1fr) plus min-width: 0
+             keeps the grid from overflowing on the narrowest screens. */
+          .rpt-report .rpt-figures { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+          .rpt-report .rpt-figure { min-width: 0; }
+          .rpt-report .rpt-figure img { max-height: 150px; object-fit: contain; }
+          .rpt-report .rpt-figure figcaption {
+            flex-direction: column; align-items: flex-start; gap: 2px; padding: 6px 8px;
+          }
+          .rpt-report .rpt-figure figcaption b { font-size: 8.5px; }
+          .rpt-report .rpt-figure figcaption span { font-size: 8px; }
+          .rpt-report .rpt-foot { flex-direction: column; gap: 14px; }
+          .rpt-report .rpt-foot-note { max-width: 100%; text-align: left; }
+        }
+        @media (max-width: 400px) {
+          .rpt-report { padding: 22px 14px 18px; }
+          .rpt-report h2.rpt-title { font-size: 24px; }
+          .rpt-report .rpt-title-meta { gap: 14px; }
+          .rpt-report .rpt-field strong { font-size: 11.5px; }
+          .rpt-report .rpt-metric strong { font-size: 11.5px; }
+          .rpt-report .rpt-prediction { font-size: 27px; }
+          .rpt-report .rpt-prob { grid-template-columns: 58px minmax(0, 1fr) 42px; }
+          .rpt-report .rpt-figures { gap: 8px; }
+          .rpt-report .rpt-figure img { max-height: 128px; }
+          .rpt-report .rpt-figure figcaption { padding: 5px 7px; }
+        }
+        /* Browser / PDF printing: drop chrome, keep the sheet intact. */
+        @media print {
+          .rpt-report {
+            max-width: none; padding: 0; border: none; border-radius: 0;
+            box-shadow: none; font-size: 11.5px;
+          }
+          .rpt-report .rpt-accent { display: none; }
+          .rpt-report .rpt-section, .rpt-report .rpt-status,
+          .rpt-report .rpt-figure, .rpt-report .rpt-foot { break-inside: avoid; }
+          .rpt-report .rpt-figure img { max-height: 105mm; object-fit: contain; width: 100%; }
+        }
+        """
+        st.markdown(f"<style>{report_sheet_css}</style>", unsafe_allow_html=True)
+
         report_sheet_inner = f"""
-          <div class="report-brand">
-            <div class="brand" style="color:#18313a;">{logo_img_tag(120)}</div>
-            <span>Educational coursework project</span>
-          </div>
-          <div class="report-section">
-            <h3>Patient History</h3>
-            <div class="report-factors-grid">
-              <div class="report-factor-item"><span>Patient Name</span><strong>{st.session_state.get('patient_name') or 'n/a'}</strong></div>
-              <div class="report-factor-item"><span>Patient ID</span><strong>{st.session_state.get('patient_id') or 'n/a'}</strong></div>
-              <div class="report-factor-item"><span>Age</span><strong>{st.session_state.get('patient_age', 'n/a')}</strong></div>
-              <div class="report-factor-item"><span>Breast side / view</span><strong>{st.session_state.get('breast_side', 'n/a')} / {st.session_state.get('mammogram_view', 'n/a')}</strong></div>
-              <div class="report-factor-item"><span>Menopausal status</span><strong>{st.session_state.get('menopausal_status', 'n/a')}</strong></div>
-              <div class="report-factor-item"><span>Family history of breast cancer</span><strong>{st.session_state.get('family_history', 'n/a')}</strong></div>
-              <div class="report-factor-item"><span>Previous breast cancer</span><strong>{st.session_state.get('previous_cancer', 'n/a')}</strong></div>
-              <div class="report-factor-item"><span>Previous breast biopsy</span><strong>{st.session_state.get('previous_biopsy', 'n/a')}</strong></div>
-              <div class="report-factor-item"><span>Breast symptoms</span><strong>{st.session_state.get('breast_symptoms', 'n/a')}</strong></div>
-              <div class="report-factor-item"><span>Previous mammogram</span><strong>{st.session_state.get('previous_mammogram', 'n/a')}</strong></div>
-              <div class="report-factor-item"><span>Previous abnormal mammogram</span><strong>{st.session_state.get('previous_abnormal_mammogram', 'n/a')}</strong></div>
+          <div class="rpt-accent"></div>
+          <header class="rpt-head">
+            <div class="rpt-brand">
+              {logo_img_tag(38)}
+              <div>
+                <div class="rpt-brand-name">OncoSense</div>
+              </div>
             </div>
-          </div>
-          <div class="report-signal {'amber-bg' if is_elevated else 'green-bg'}">
+            <div class="rpt-head-meta">
+              <span class="rpt-kicker">Mammography screening</span>
+              <span class="rpt-meta-line">Report {report_id}</span>
+            </div>
+          </header>
+          <div class="rpt-title-row">
             <div>
-              <div class="eyebrow" style="color:inherit;">Algorithmic signal</div>
+              <h2 class="rpt-title">AI Screening<br><em>Report</em></h2>
+            </div>
+            <div class="rpt-title-meta">
+              <div><span>Study date</span><strong>{report_date}</strong></div>
+              <div><span>Time</span><strong>{report_time}</strong></div>
+              <div><span>Modality</span><strong>Mammography</strong></div>
+            </div>
+          </div>
+          <div class="rpt-status {'rpt-status--elevated' if is_elevated else 'rpt-status--low'}">
+            <div>
+              <span class="rpt-status-label">Screening outcome</span>
               <strong>{finding}</strong>
-              <p>Malignant score: {malignant_prob:.2f} / 1.00 &bull; threshold {threshold:.2f}</p>
+              <p>Predicted <b>{pred_label.capitalize()}</b> &middot; {confidence*100:.1f}% confidence
+              &middot; decision threshold {threshold:.2f}</p>
             </div>
-            <div class="signal-pill {tone}">{malignant_prob:.2f}</div>
-          </div>
-          <div class="report-section">
-            <h3>Class Probability Breakdown</h3>
-            <div class="report-factors-grid">
-              <div class="report-factor-item"><span>Malignant probability</span><strong>{malignant_prob*100:.1f}%</strong></div>
-              <div class="report-factor-item"><span>Benign probability</span><strong>{benign_prob*100:.1f}%</strong></div>
-              <div class="report-factor-item"><span>Decision threshold</span><strong>{threshold:.3f}</strong></div>
+            <div class="rpt-gauge">
+              <b>{malignant_prob*100:.1f}%</b>
+              <span>Malignant probability</span>
             </div>
           </div>
-          <div class="report-section">
-            <h3>Clinical Stage</h3>
-            <div class="report-factors-grid">
-              <div class="report-factor-item"><span>Clinical T / N / M</span><strong>{clinical_t} / {clinical_n} / {clinical_m}</strong></div>
-              <div class="report-factor-item"><span>Cancer Stage</span><strong>{stage_label}</strong></div>
+          <div class="rpt-columns">
+            <section class="rpt-section">
+              <div class="rpt-section-head"><span class="rpt-num">01</span><h3>Patient &amp; examination</h3></div>
+              <div class="rpt-grid">
+                <div class="rpt-field"><span>Patient name</span><strong>{st.session_state.get('patient_name') or '&mdash;'}</strong></div>
+                <div class="rpt-field"><span>Patient ID</span><strong>{st.session_state.get('patient_id') or '&mdash;'}</strong></div>
+                <div class="rpt-field"><span>Age</span><strong>{st.session_state.get('patient_age', '&mdash;')}</strong></div>
+                <div class="rpt-field"><span>Breast side</span><strong>{st.session_state.get('breast_side') or '&mdash;'}</strong></div>
+                <div class="rpt-field"><span>View</span><strong>{st.session_state.get('mammogram_view') or '&mdash;'}</strong></div>
+                <div class="rpt-field"><span>Menopausal status</span><strong>{st.session_state.get('menopausal_status') or '&mdash;'}</strong></div>
+              </div>
+            </section>
+            <section class="rpt-section">
+              <div class="rpt-section-head"><span class="rpt-num">02</span><h3>Relevant history</h3></div>
+              <div class="rpt-grid">
+                <div class="rpt-field"><span>Family history</span><strong>{st.session_state.get('family_history') or '&mdash;'}</strong></div>
+                <div class="rpt-field"><span>Previous breast cancer</span><strong>{st.session_state.get('previous_cancer') or '&mdash;'}</strong></div>
+                <div class="rpt-field"><span>Previous biopsy</span><strong>{st.session_state.get('previous_biopsy') or '&mdash;'}</strong></div>
+                <div class="rpt-field"><span>Breast symptoms</span><strong>{st.session_state.get('breast_symptoms') or '&mdash;'}</strong></div>
+              </div>
+            </section>
+          </div>
+          <section class="rpt-section">
+            <div class="rpt-section-head"><span class="rpt-num">03</span><h3>Model result</h3></div>
+            <div class="rpt-result">
+              <div>
+                <span class="rpt-label">Predicted class</span>
+                <div class="rpt-prediction {'rpt-prediction--elevated' if is_elevated else 'rpt-prediction--low'}">{pred_label.capitalize()}</div>
+                <div class="rpt-prob">
+                  <span>Malignant</span>
+                  <div class="rpt-prob-track"><i style="width:{malignant_prob*100:.1f}%; background:#C9578B;"></i></div>
+                  <b>{malignant_prob*100:.1f}%</b>
+                </div>
+                <div class="rpt-prob">
+                  <span>Benign</span>
+                  <div class="rpt-prob-track"><i style="width:{benign_prob*100:.1f}%; background:#4f9e8b;"></i></div>
+                  <b>{benign_prob*100:.1f}%</b>
+                </div>
+              </div>
+              <div class="rpt-metrics">
+                <div class="rpt-metric"><span>Confidence</span><strong>{confidence*100:.1f}%</strong></div>
+                <div class="rpt-metric"><span>Threshold</span><strong>{threshold:.2f}</strong></div>
+                <div class="rpt-metric"><span>Cancer stage</span><strong>{stage_value}</strong></div>
+                <div class="rpt-metric"><span>Clinical T / N / M</span><strong>{tnm_value}</strong></div>
+              </div>
             </div>
-            <p style="color:hsl(var(--muted)); font-size:11.5px; line-height:1.6; margin-top:6px;">
-              {stage_desc or "Screening indicates benign tissue features."}
-            </p>
-          </div>
-          <div class="report-section">
-            <h3>AI Analysis</h3>
-            <p>Mammogram appears <strong>{'Suspicious' if is_elevated else 'Normal / Benign'}</strong>.
-            {f'The model detected a region with patterns commonly associated with malignant findings -- see the attached Grad-CAM heatmap for the highlighted area. Morphometry analysis categorized the lesion as {stage_label}.' if is_elevated else 'No suspicious malignant mass or microcalcification cluster was identified in the analyzed views.'}</p>
-          </div>
-          <div class="report-section">
-            <h3>Possible Risk Factors</h3>
-            <ul style="margin:0 0 0 18px; padding:0; line-height:1.8;">{risk_factors_html}</ul>
-          </div>
-          <div class="report-section">
-            <h3>Why It May Occur</h3>
-            <p>{narrative['why_it_may_occur']}</p>
-          </div>
-          <div class="report-section">
-            <h3>Risk Reduction</h3>
-            <ul style="margin:0 0 0 18px; padding:0; line-height:1.8;">{risk_reduction_html}</ul>
-          </div>
+            <p class="rpt-note">{stage_note}</p>
+          </section>
+          <section class="rpt-section">
+            <div class="rpt-section-head"><span class="rpt-num">04</span><h3>Imaging &amp; explainability</h3></div>
+            <div class="rpt-figures">
+              <figure class="rpt-figure">
+                <img src="data:image/png;base64,{orig_b64}" alt="Preprocessed mammogram for this screening" />
+                <figcaption><b>Mammogram</b><span>Preprocessed input</span></figcaption>
+              </figure>
+              <figure class="rpt-figure">
+                <img src="data:image/png;base64,{img_b64}" alt="Grad-CAM attention overlay for the model prediction" />
+                <figcaption><b>Grad-CAM</b><span>Attention overlay</span></figcaption>
+              </figure>
+            </div>
+          </section>
+          <footer class="rpt-foot">
+            <div class="rpt-sign">
+              <span>Reported by</span>
+              <strong>{doctor_name}</strong>
+              <span class="rpt-sign-date">Generated {now_str}</span>
+            </div>
+            <p class="rpt-foot-note">Research and educational output. Not a diagnosis or medical advice.
+            This report supports &mdash; and does not replace &mdash; review of the original mammogram and
+            clinical judgement.</p>
+          </footer>
         """
 
-        st.markdown(f'<div class="panel report-sheet">{report_sheet_inner}</div>', unsafe_allow_html=True)
+        st.markdown(f'<div class="rpt-report">{report_sheet_inner}</div>', unsafe_allow_html=True)
 
         report_export_html = f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8" />
-<title>OncoSense Report - {uploaded_file.name}</title>
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>OncoSense | Mammography Screening Report - {report_id}</title>
 <style>{REPORT_EXPORT_CSS}</style>
+<style>{report_sheet_css}</style>
 </head><body>
-<div class="report-sheet">{report_sheet_inner}</div>
+<div class="rpt-report">{report_sheet_inner}</div>
 </body></html>"""
 
         # Persist this screening to the clinician-facing patient history: the
@@ -1042,6 +1689,10 @@ else:
                 'style="width:100%; justify-content:center; box-sizing:border-box; margin-top:2px;">View Report</a>',
                 unsafe_allow_html=True,
             )
+        st.caption(
+            "The download is a self-contained HTML report. Open it in any browser and print to PDF "
+            "to file a signed copy."
+        )
 
 
 # -------------------------------------------------------------------- Footer

@@ -343,20 +343,46 @@ def _write_cookie_js(name: str, value: str, days: int) -> None:
     # URL-encode the value to keep it safe inside the cookie string.
     import urllib.parse
     safe_value = urllib.parse.quote(value, safe="")
+    max_age = days * 86400
+    cookie_str = (
+        f"{name}={safe_value}; path=/; max-age={max_age}; "
+        f"expires={exp}; SameSite=Lax"
+    )
     js = (
-        f"document.cookie = '{name}={safe_value}; "
-        f"path=/; expires={exp}; SameSite=Strict';"
+        f"try {{ window.parent.document.cookie = '{cookie_str}'; }} catch (e) {{}} "
+        f"document.cookie = '{cookie_str}';"
     )
     _st_components.html(f"<script>{js}</script>", height=0)
 
 
 def _delete_cookie_js(name: str) -> None:
     """Expire a browser cookie immediately via an inline <script> tag."""
+    cookie_str = (
+        f"{name}=; path=/; max-age=0; "
+        f"expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax"
+    )
     js = (
-        f"document.cookie = '{name}=; "
-        f"path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Strict';"
+        f"try {{ window.parent.document.cookie = '{cookie_str}'; }} catch (e) {{}} "
+        f"document.cookie = '{cookie_str}';"
     )
     _st_components.html(f"<script>{js}</script>", height=0)
+
+
+def _decode_cookie_json(raw) -> dict | None:
+    """Decode a cookie value that may be a dict, raw JSON, or URL-encoded JSON."""
+    if not raw:
+        return None
+    if isinstance(raw, dict):
+        return raw
+    import urllib.parse
+    for candidate in (raw, urllib.parse.unquote(str(raw))):
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
+        except (ValueError, TypeError):
+            continue
+    return None
 
 
 def restore_login_from_cookies(cookies: dict) -> tuple[str, str] | None:
@@ -364,14 +390,10 @@ def restore_login_from_cookies(cookies: dict) -> tuple[str, str] | None:
     get_browser_cookies()) and returns (doctor_name, doctor_email),
     or None if the cookie is absent or malformed.
     """
-    raw = cookies.get(AUTH_COOKIE_NAME) if cookies else None
-    if not raw:
+    data = _decode_cookie_json(cookies.get(AUTH_COOKIE_NAME) if cookies else None)
+    if not data:
         return None
-    try:
-        data = raw if isinstance(raw, dict) else json.loads(raw)
-        name, email = data.get("n", ""), data.get("e", "")
-    except (ValueError, TypeError, AttributeError):
-        return None
+    name, email = data.get("n", ""), data.get("e", "")
     return (name, email) if name else None
 
 
@@ -379,8 +401,7 @@ def set_login_cookie(doctor_name: str, doctor_email: str,
                      remember: bool = True) -> None:
     """Write the doctor auth cookie using a native JS snippet."""
     payload = json.dumps({"n": doctor_name, "e": doctor_email})
-    days = AUTH_COOKIE_DAYS if remember else 1
-    _write_cookie_js(AUTH_COOKIE_NAME, payload, days)
+    _write_cookie_js(AUTH_COOKIE_NAME, payload, AUTH_COOKIE_DAYS)
 
 
 def clear_login_cookie() -> None:
@@ -576,14 +597,10 @@ def change_patient_password(patient_user_id: str, current_password: str, new_pas
 
 
 def restore_patient_login_from_cookies(cookies: dict) -> dict | None:
-    raw = cookies.get(PATIENT_AUTH_COOKIE_NAME) if cookies else None
-    if not raw:
+    data = _decode_cookie_json(cookies.get(PATIENT_AUTH_COOKIE_NAME) if cookies else None)
+    if not data:
         return None
-    try:
-        data = raw if isinstance(raw, dict) else json.loads(raw)
-        user_id = data.get("u", "")
-    except (ValueError, TypeError, AttributeError):
-        return None
+    user_id = data.get("u", "")
     if not user_id:
         return None
     return {
@@ -596,8 +613,7 @@ def set_patient_login_cookie(patient_user_id: str, patient_id: str,
                              patient_name: str, email: str, remember: bool = True) -> None:
     """Write the patient auth cookie using a native JS snippet."""
     payload = json.dumps({"u": patient_user_id, "p": patient_id, "n": patient_name, "e": email})
-    days = PATIENT_AUTH_COOKIE_DAYS if remember else 1
-    _write_cookie_js(PATIENT_AUTH_COOKIE_NAME, payload, days)
+    _write_cookie_js(PATIENT_AUTH_COOKIE_NAME, payload, PATIENT_AUTH_COOKIE_DAYS)
 
 
 def clear_patient_login_cookie() -> None:
@@ -1252,6 +1268,14 @@ def inject_spa_navigation() -> None:
           try {
             var win = window.parent;
             var doc = win.document;
+            // Ensure viewport-fit=cover for iPhone notch / safe-area-inset-* support
+            var vp = doc.querySelector('meta[name="viewport"]');
+            if (vp) {
+              var content = vp.getAttribute('content') || '';
+              if (content.indexOf('viewport-fit=cover') === -1) {
+                vp.setAttribute('content', content ? content + ', viewport-fit=cover' : 'width=device-width, initial-scale=1, viewport-fit=cover');
+              }
+            }
             if (win.__oncosense_spa_nav_installed) return;
             win.__oncosense_spa_nav_installed = true;
 
@@ -1286,6 +1310,319 @@ def inject_spa_navigation() -> None:
         """,
         height=0,
     )
+
+
+PAGE_ROUTES = (
+    "/Screening",
+    "/Patient_Login",
+    "/Patient_Dashboard",
+    "/History",
+    "/Appointments",
+    "/Education",
+    "/Research",
+    "/AI_Assistant",
+)
+
+
+def install_page_router(active_route: str = "") -> None:
+    """Keeps the browser on the page the user is actually viewing.
+
+    Streamlit derives its app base path from the URL the tab was opened at:
+    a cold load of /Screening makes the client treat /Screening as the app
+    root, so the server is asked for the default page and the landing page
+    renders even though the address bar still says /Screening. Refreshing
+    therefore threw the user back to the landing page.
+
+    This injects a tiny router into the parent document that:
+      1. maps the address bar path back to a known page route,
+      2. switches to that page through Streamlit's own client router
+         (history.pushState + popstate, the same mechanism the navbar uses),
+      3. rewrites the (sometimes duplicated) browser path back to the
+         canonical route, and
+      4. covers the screen while restoring so the landing page never flashes.
+
+    Called once from app.py before navigation runs (so it also fires when the
+    default page renders first) and once per page with its own route, which
+    records the active route and lets the router finish cleaning up.
+
+    The state lives on the parent window, so it survives component reloads.
+    """
+    script = """
+(function () {
+  try {
+    var win = window.parent;
+    var doc = win.document;
+    var ROUTES = __ROUTES__;
+    var HOME = "/";
+    var CURRENT = __ACTIVE__;
+
+    var R = win.__oncosenseRouteState;
+    if (!R) {
+      R = win.__oncosenseRouteState = {
+        route: "", target: null, tries: 0, timer: null, guard: []
+      };
+    }
+    if (CURRENT) R.route = CURRENT;
+
+    // Streamlit prefixes the page path with the entry URL path (so a session
+    // opened on /Screening rewrites URLs as /Screening/Screening). Collapse
+    // those duplicated segments for every history update, and watch the
+    // address bar in case Streamlit sets it another way.
+    if (!win.__oncosenseUrlFixer) {
+      win.__oncosenseUrlFixer = true;
+      var originalPush = win.history.pushState;
+      var originalReplace = win.history.replaceState;
+      var fixUrl = function (url) {
+        try {
+          if (url === undefined || url === null || url === "") return url;
+          var u = new win.URL(url, win.location.href);
+          var p = u.pathname.replace(/\\/+$/, "");
+          for (var i = 0; i < ROUTES.length; i++) {
+            var r = ROUTES[i];
+            var dup = (r + r).toLowerCase();
+            if (p.toLowerCase().slice(-dup.length) === dup) {
+              p = p.slice(0, p.length - r.length);
+              return p + u.search + u.hash;
+            }
+          }
+        } catch (e) {}
+        return url;
+      };
+      win.history.pushState = function (state, title, url) {
+        return originalPush.call(win.history, state, title, fixUrl(url));
+      };
+      win.history.replaceState = function (state, title, url) {
+        return originalReplace.call(win.history, state, title, fixUrl(url));
+      };
+      win.setInterval(function () {
+        try {
+          var fixed = fixUrl(win.location.href);
+          if (fixed !== win.location.href) {
+            win.history.replaceState({}, "", fixed);
+          }
+        } catch (e) {}
+      }, 700);
+    }
+
+    function norm(p) {
+      try { p = decodeURIComponent(p || ""); } catch (e) { p = ""; }
+      p = String(p).replace(/\\/+$/, "");
+      return p || HOME;
+    }
+
+    function routeFromPath() {
+      var p = norm(win.location.pathname).toLowerCase();
+      var best = "";
+      for (var i = 0; i < ROUTES.length; i++) {
+        var r = ROUTES[i], rl = r.toLowerCase();
+        if (p === rl || p.slice(-rl.length) === rl) {
+          if (rl.length > best.length) best = r;
+        }
+      }
+      return best || HOME;
+    }
+
+    function showOverlay(on) {
+      var el = doc.getElementById("oncosense-route-overlay");
+      if (!on) { if (el) el.remove(); return; }
+      if (el) return;
+      if (!doc.getElementById("oncosense-route-overlay-style")) {
+        var style = doc.createElement("style");
+        style.id = "oncosense-route-overlay-style";
+        style.textContent =
+          "@keyframes oncosense-route-spin{to{transform:rotate(360deg)}}" +
+          "@media (prefers-reduced-motion: reduce){" +
+          "#oncosense-route-overlay .os-route-spinner{animation:none !important}}";
+        (doc.head || doc.documentElement).appendChild(style);
+      }
+      el = doc.createElement("div");
+      el.id = "oncosense-route-overlay";
+      el.setAttribute("role", "status");
+      el.setAttribute("aria-live", "polite");
+      el.style.cssText = [
+        "position:fixed", "inset:0", "z-index:2147483646",
+        "display:flex", "align-items:center", "justify-content:center",
+        "background:#0b1016", "color:#9fb0c3",
+        "font:13.5px/1.4 Inter,system-ui,-apple-system,sans-serif",
+        "letter-spacing:.02em"
+      ].join(";");
+      el.innerHTML =
+        '<div style="text-align:center">' +
+        '<div class="os-route-spinner" style="width:22px;height:22px;margin:0 auto 14px;' +
+        'border-radius:50%;border:2px solid rgba(255,255,255,.16);' +
+        'border-top-color:#f472b6;animation:oncosense-route-spin .8s linear infinite"></div>' +
+        "Restoring your page&hellip;</div>";
+      (doc.body || doc.documentElement).appendChild(el);
+    }
+
+    function canonical(route) {
+      try {
+        var want = route + win.location.search + win.location.hash;
+        if (norm(win.location.pathname) !== norm(route)) {
+          win.history.replaceState({}, "", want);
+        }
+      } catch (e) {}
+    }
+
+    function settle(route) {
+      // Streamlit may rewrite the URL just after a page switch; re-apply the
+      // canonical path a few times so a refresh always lands on the page.
+      canonical(route);
+      [250, 700, 1500].forEach(function (delay) {
+        try { win.setTimeout(function () { canonical(route); }, delay); } catch (e) {}
+      });
+    }
+
+    function stop() {
+      if (R.timer) { win.clearInterval(R.timer); R.timer = null; }
+      showOverlay(false);
+    }
+
+    // Retry schedule (ms after the restore started). A cold load is slow:
+    // Streamlit renders the default page first and its client router may not
+    // be listening yet, so the first switch requests are lost. Retry with a
+    // widening gap -- asking again on every tick makes the client cancel the
+    // switch it is already working on and the app never gets there.
+    var RETRY_AT = [0, 500, 1200, 2400, 4000, 6000, 9000, 13000, 18000, 24000, 31000, 39000];
+
+    function tick() {
+      var target = R.target;
+      if (!target) return;
+      var active = norm(R.route).toLowerCase();
+      if (active === norm(target).toLowerCase()) {
+        settle(target);
+        stop();
+        return;
+      }
+      if (!R.startedAt) { R.startedAt = Date.now(); R.attempt = 0; }
+      var waited = Date.now() - R.startedAt;
+      if (waited > 45000) { stop(); return; }
+      if (waited > 20000) showOverlay(false);
+      if (R.attempt >= RETRY_AT.length) return;
+      if (waited >= RETRY_AT[R.attempt]) {
+        R.attempt++;
+        try { win.dispatchEvent(new win.PopStateEvent("popstate")); } catch (e) {}
+      }
+    }
+
+    function boot() {
+      var target = routeFromPath();
+      if (target === HOME) {
+        R.target = null;
+        R.restoring = "";
+        stop();
+        return;
+      }
+      R.target = target;
+      if (norm(R.route).toLowerCase() === norm(target).toLowerCase()) {
+        R.restoring = "";
+        settle(target);
+        stop();
+        return;
+      }
+      // Already restoring this route: leave the running attempt alone. Every
+      // rerun re-runs this script, and restarting the attempt (or firing
+      // another popstate) from here would make Streamlit cancel its own
+      // pending page switch.
+      if (R.restoring === target && R.timer) return;
+      R.restoring = target;
+      R.attempt = 0;
+      R.startedAt = Date.now();
+      try {
+        var intro = doc.getElementById("oncosense-intro");
+        if (intro) intro.remove();
+      } catch (e) {}
+      showOverlay(true);
+      tick();
+      if (!R.timer) R.timer = win.setInterval(tick, 250);
+    }
+
+    boot();
+  } catch (err) {
+    try {
+      var overlay = window.parent.document.getElementById("oncosense-route-overlay");
+      if (overlay) overlay.remove();
+    } catch (e) {}
+  }
+})();
+"""
+    script = script.replace("__ROUTES__", json.dumps(list(PAGE_ROUTES)))
+    script = script.replace("__ACTIVE__", json.dumps(active_route or ""))
+    _st_components.html(f"<script>{script}</script>", height=0)
+
+def render_mobile_navbar(active_page: str = "") -> None:
+    """Renders a fixed mobile/tablet topbar + hamburger drawer (<= 1024px).
+
+    Hidden on desktop (> 1024px) so the existing laptop layout remains unchanged.
+    Uses a pure CSS checkbox toggle so it works reliably across iOS Safari,
+    Android Chrome, and Streamlit's DOM without extra JS state.
+    """
+    links = [
+        ("/", "Home"),
+        ("/Screening", "Doctor Login"),
+        ("/Patient_Login", "Patient Login"),
+        ("/Education", "Education Center"),
+        ("/AI_Assistant", "AI Assistant"),
+    ]
+    nav_links_html = "".join(
+        f'<a href="{href}" target="_self" class="{"active" if active_page == href else ""}">{label}</a>'
+        for href, label in links
+    )
+    st.markdown(
+        f"""
+        <div class="os-mobile-nav-wrap">
+          <input type="checkbox" id="os-nav-toggle" class="os-nav-toggle-input" aria-label="Toggle navigation menu" />
+          <div class="os-mobile-topbar">
+            <a href="/" target="_self" aria-label="OncoSense home" class="os-mobile-brand">
+              {logo_img_tag(42)}
+            </a>
+            <label for="os-nav-toggle" class="os-nav-toggle-label" aria-label="Open menu">
+              <span></span><span></span><span></span>
+            </label>
+          </div>
+          <label for="os-nav-toggle" class="os-mobile-backdrop" aria-hidden="true"></label>
+          <nav class="os-mobile-drawer" aria-label="Mobile navigation">
+            {nav_links_html}
+          </nav>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def desktop_header_html(actions_html: str = "") -> str:
+    """Markup for the shared fixed desktop header (>= 1025px).
+
+    Exposed separately so pages that already emit a markdown block can embed
+    the header there without adding an extra Streamlit block (which would add
+    an empty flex gap on mobile/tablet where the header is hidden).
+    """
+    actions = (
+        f'<nav class="os-desktop-header-actions" aria-label="Quick links">{actions_html}</nav>'
+        if actions_html.strip()
+        else ""
+    )
+    return (
+        '<header class="os-desktop-header" role="banner">'
+        '<a class="os-desktop-logo" href="/" target="_self" aria-label="OncoSense home">'
+        f'{logo_img_tag(72)}'
+        '</a>'
+        f'{actions}'
+        '</header>'
+    )
+
+
+def render_desktop_header(actions_html: str = "") -> None:
+    """Renders the shared fixed desktop header (>= 1025px) used by every page.
+
+    A single logo element in a fixed top bar keeps the OncoSense mark at the
+    exact same position, size and alignment on every route (public pages,
+    sign-in screens, and authenticated workspaces). The header is hidden
+    below 1025px so the existing mobile/tablet topbar and drawer are
+    untouched. Optional page-specific quick links are passed via
+    ``actions_html`` and mirror the links those pages already had.
+    """
+    st.markdown(desktop_header_html(actions_html), unsafe_allow_html=True)
 
 
 def render_floating_ai_widget() -> None:
@@ -1367,6 +1704,25 @@ def render_floating_ai_widget() -> None:
         .st-key-floating_ai_footer {{
             padding: 8px 16px 14px; border-top: 1px solid hsl(var(--stroke));
         }}
+        @media (max-width: 640px) {{
+            .st-key-floating_ai_fab {{
+                bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+                right: calc(16px + env(safe-area-inset-right, 0px));
+            }}
+            .st-key-floating_ai_panel {{
+                left: 12px !important;
+                right: 12px !important;
+                width: auto !important;
+                bottom: calc(82px + env(safe-area-inset-bottom, 0px));
+                height: min(460px, 70dvh) !important;
+            }}
+        }}
+        @media (max-height: 500px) and (max-width: 920px) {{
+            .st-key-floating_ai_panel {{
+                bottom: 72px;
+                height: calc(100dvh - 88px) !important;
+            }}
+        }}
         </style>
         """,
         unsafe_allow_html=True,
@@ -1438,7 +1794,7 @@ CSS = """
 html, body, [class*="css"] { font-family: var(--font-body); }
 .stApp { background: hsl(var(--bg)); }
 header[data-testid="stHeader"] { background: transparent; }
-#MainMenu, footer, [data-testid="stStatusWidget"], [data-testid="stSidebarNav"] { visibility: hidden; display: none; }
+#MainMenu, footer:not(.rpt-foot), [data-testid="stStatusWidget"], [data-testid="stSidebarNav"] { visibility: hidden; display: none; }
 .block-container { padding: 6.5rem 2.4rem 2rem; max-width: 100%; width: 100%; }
 h1, h2, h3, p { margin: 0; }
 * { box-sizing: border-box; }
@@ -1994,6 +2350,955 @@ div[data-testid="stChatMessageAvatarAssistant"] span[data-testid="stIconMaterial
 div[data-testid="stChatMessageContent"] p {
   color: hsl(var(--text)); font-size: 13.5px; line-height: 1.6;
 }
+
+/* ==========================================================================
+   Responsive Design (Tablet <= 1024px, Mobile <= 900px / <= 640px)
+   Desktop (> 1024px) keeps the original layout unchanged.
+   ========================================================================== */
+html, body, .stApp { overflow-x: clip; max-width: 100%; }
+img, video, canvas, svg { max-width: 100%; }
+.table-scroll-wrap {
+  width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch;
+  margin-bottom: 12px;
+}
+
+.awareness-list.cols-2 { grid-template-columns: repeat(2, 1fr); }
+.guideline-row.cols-2 { grid-template-columns: repeat(2, 1fr); }
+.cards-row.cols-2 { grid-template-columns: repeat(2, 1fr); }
+.cards-row.cols-3 { grid-template-columns: repeat(3, 1fr); }
+
+/* ----------------------------------------------------- Desktop header */
+/* Hidden on tablet/phone so the existing mobile topbar/drawer layouts
+   are unchanged. Desktop pages share one fixed header + logo placement. */
+.os-desktop-header { display: none; }
+
+@media (min-width: 1025px) {
+  :root { --os-header-h: 88px; }
+
+  .os-desktop-header {
+    position: fixed; top: 0; left: 0; right: 0;
+    height: var(--os-header-h);
+    z-index: 999996;
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 20px; padding: 0 24px;
+    background: hsl(var(--surface));
+    border-bottom: 1px solid hsl(var(--stroke));
+    box-shadow: 0 6px 22px rgba(0, 0, 0, .28);
+  }
+  .stApp a.os-desktop-logo {
+    display: flex; align-items: center; flex-shrink: 0;
+    height: 100%; text-decoration: none !important; color: inherit;
+  }
+  .os-desktop-header .os-desktop-logo img {
+    height: 72px !important; width: auto !important;
+    max-width: none !important; object-fit: contain; display: block;
+  }
+  .os-desktop-header-actions {
+    display: flex; align-items: center; gap: 10px; flex-shrink: 0;
+  }
+  .os-desktop-header-actions .btn { white-space: nowrap; }
+
+  /* Reserve the header's height so page content never sits beneath it.
+     Desktop only: keep the gap compact so every page's first section starts
+     just below the fixed header. */
+  .stApp .block-container {
+    padding-top: calc(var(--os-header-h) + 0.75rem) !important;
+  }
+  /* Streamlit renders injected CSS, helper iframes, the hidden mobile nav and
+     the floating-assistant anchor as zero-height flex children of the main
+     vertical block. Each one still triggers Streamlit's 1rem row gap, adding
+     ~80-160px of dead space above the first real section. Cancel just that
+     trailing gap on those empty setup blocks (desktop only) so the content
+     starts right where the block-container padding ends. */
+  .stApp [data-testid="stMainBlockContainer"] > div > .stElementContainer[height="0px"],
+  .stApp [data-testid="stMainBlockContainer"] > div > .stElementContainer:has(> .stMarkdown > div > div[data-testid="stMarkdownContainer"] > style:only-child),
+  .stApp [data-testid="stMainBlockContainer"] > div > .stElementContainer:has(> .stMarkdown .os-mobile-nav-wrap),
+  .stApp [data-testid="stMainBlockContainer"] > div > .stElementContainer:has(> .stMarkdown > div > div[data-testid="stMarkdownContainer"] > header.os-desktop-header:last-child),
+  .stApp [data-testid="stMainBlockContainer"] > div > .stElementContainer:has(> .stMarkdown > div > div[data-testid="stMarkdownContainer"] > div[id]:only-child:empty),
+  .stApp [data-testid="stMainBlockContainer"] > div > [data-testid="stLayoutWrapper"]:has(.st-key-floating_ai_fab),
+  .stApp [data-testid="stMainBlockContainer"] > div > [data-testid="stLayoutWrapper"]:has([data-testid="stSkeleton"]) {
+    margin-bottom: -1rem !important;
+  }
+  /* Screening's own header uses a negative margin to cancel those zero-height
+     setup gaps on tablet/phone. They're already collapsed on desktop, so
+     cancel the negative offset there and keep the heading right below the bar. */
+  .stApp .block-container:has(#screening-header) {
+    padding-top: calc(var(--os-header-h) + 0.75rem) !important;
+  }
+  .stApp .block-container:has(#screening-header) #screening-header.section {
+    margin-top: 0 !important;
+  }
+  /* The shared header owns the logo; hide the duplicate in-page copy. */
+  .stApp #screening-header .screening-header-logo { display: none !important; }
+
+  /* Authenticated workspaces: sidebar starts below the fixed header and its
+     duplicate brand mark is hidden on desktop (still present on tablet). */
+  .stApp section[data-testid="stSidebar"] {
+    margin-top: var(--os-header-h) !important;
+    height: calc(100vh - var(--os-header-h)) !important;
+  }
+  .stApp section[data-testid="stSidebar"] .brand { display: none !important; }
+  .stApp section[data-testid="stSidebar"] [data-testid="stSidebarHeader"] {
+    height: 28px !important;
+    min-height: 28px !important;
+    margin-bottom: 0 !important;
+    padding: 0 !important;
+  }
+  .stApp section[data-testid="stSidebar"] [data-testid="stSidebarUserContent"] {
+    padding-top: 0 !important;
+  }
+  .stApp section[data-testid="stSidebar"] .profile {
+    margin-top: 8px !important;
+  }
+
+  /* When the sidebar is collapsed, Streamlit's expand control lives inside
+     its transparent top header. Let the header stay click-through (above our
+     bar in z-order) and dock the expand button inside our header bar next to
+     the logo, so it never hides behind the bar or overlaps page content. */
+  .stApp header[data-testid="stHeader"] {
+    z-index: 999997 !important;
+    pointer-events: none !important;
+  }
+  .stApp [data-testid="stExpandSidebarButton"] {
+    position: fixed !important;
+    top: calc((var(--os-header-h) - 28px) / 2) !important;
+    left: 146px !important;
+    width: 28px !important;
+    height: 28px !important;
+    z-index: 999998 !important;
+    pointer-events: auto !important;
+    background: hsl(var(--stroke) / .45) !important;
+    border: 1px solid hsl(var(--stroke)) !important;
+    border-radius: 8px !important;
+    color: hsl(var(--text)) !important;
+  }
+  .stApp [data-testid="stExpandSidebarButton"] span,
+  .stApp [data-testid="stExpandSidebarButton"] [data-testid="stIconMaterial"] {
+    color: hsl(var(--text)) !important;
+  }
+}
+
+/* Mobile/tablet hamburger navbar (hidden on desktop) */
+.os-mobile-nav-wrap { display: none; }
+.os-nav-toggle-input { display: none; }
+.os-mobile-topbar {
+  position: fixed; top: 0; left: 0; right: 0; z-index: 9600;
+  display: flex; align-items: center; justify-content: space-between;
+  padding: calc(8px + env(safe-area-inset-top, 0px)) calc(14px + env(safe-area-inset-right, 0px)) 8px calc(14px + env(safe-area-inset-left, 0px));
+  height: calc(58px + env(safe-area-inset-top, 0px));
+  background: hsl(var(--surface) / .9);
+  backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
+  border-bottom: 1px solid hsl(var(--stroke));
+}
+.os-mobile-brand { display: flex; align-items: center; text-decoration: none; overflow: hidden; max-height: 52px; }
+.os-mobile-brand img { height: 52px !important; width: auto !important; max-width: 185px !important; object-fit: contain; }
+.os-nav-toggle-label {
+  display: flex; flex-direction: column; justify-content: center; gap: 5px;
+  width: 42px; height: 42px; cursor: pointer; border-radius: 10px;
+  border: 1px solid hsl(var(--stroke)); background: hsl(var(--bg) / .55);
+  flex-shrink: 0;
+}
+.os-nav-toggle-label span {
+  width: 18px; height: 2px; background: hsl(var(--text)); margin: 0 auto;
+  border-radius: 2px; transition: transform .25s ease, opacity .25s ease;
+}
+.os-mobile-backdrop {
+  display: none; position: fixed; inset: 0; z-index: 9580;
+  background: rgba(5, 3, 5, .55); backdrop-filter: blur(2px);
+}
+.os-mobile-drawer {
+  pointer-events: none; opacity: 0; transform: translateY(-10px);
+  display: flex; flex-direction: column; gap: 4px;
+  position: fixed; top: calc(64px + env(safe-area-inset-top, 0px));
+  left: 12px; right: 12px; z-index: 9590; max-width: 380px; margin: 0 auto;
+  background: hsl(var(--surface) / .98); backdrop-filter: blur(22px);
+  border: 1px solid hsl(var(--stroke)); border-radius: 18px; padding: 12px;
+  box-shadow: 0 22px 54px rgba(0,0,0,.55);
+  transition: opacity .22s ease, transform .22s ease;
+}
+.os-mobile-drawer a {
+  color: hsl(var(--muted)) !important; text-decoration: none !important;
+  padding: 12px 14px; border-radius: 10px; font-size: 14px; font-weight: 600;
+  min-height: 44px; display: flex; align-items: center;
+}
+.os-mobile-drawer a:hover, .os-mobile-drawer a.active {
+  background: hsl(var(--stroke) / .65); color: hsl(var(--text)) !important;
+}
+.os-nav-toggle-input:checked ~ .os-mobile-backdrop { display: block; }
+.os-nav-toggle-input:checked ~ .os-mobile-drawer {
+  opacity: 1; pointer-events: auto; transform: translateY(0);
+}
+.os-nav-toggle-input:checked ~ .os-mobile-topbar .os-nav-toggle-label span:nth-child(1) {
+  transform: translateY(7px) rotate(45deg);
+}
+.os-nav-toggle-input:checked ~ .os-mobile-topbar .os-nav-toggle-label span:nth-child(2) {
+  opacity: 0;
+}
+.os-nav-toggle-input:checked ~ .os-mobile-topbar .os-nav-toggle-label span:nth-child(3) {
+  transform: translateY(-7px) rotate(-45deg);
+}
+
+/* Mobile portal quick-nav (hidden on desktop) */
+.st-key-mobile_portal_nav { display: none; }
+
+@media (max-width: 1024px) {
+  .desktop-only-header { display: none !important; }
+  .os-mobile-nav-wrap { display: block; }
+  .st-key-mobile_portal_nav {
+    display: block; margin-bottom: 16px;
+  }
+  .st-key-mobile_portal_nav div[data-testid="stHorizontalBlock"] {
+    flex-direction: row !important; flex-wrap: wrap !important; gap: 6px !important;
+  }
+  .st-key-mobile_portal_nav div[data-testid="stColumn"] {
+    width: auto !important; flex: 1 1 calc(50% - 6px) !important; min-width: 140px !important;
+  }
+  .st-key-mobile_portal_nav div[data-testid="stButton"] button {
+    font-size: 12px !important; padding: 8px 10px !important; min-height: 40px !important;
+    border-radius: 12px !important;
+  }
+
+  .block-container {
+    padding: calc(4.75rem + env(safe-area-inset-top, 0px)) calc(1.5rem + env(safe-area-inset-right, 0px)) calc(2rem + env(safe-area-inset-bottom, 0px)) calc(1.5rem + env(safe-area-inset-left, 0px)) !important;
+  }
+  .block-container:has(.hero-section) {
+    padding-top: calc(58px + env(safe-area-inset-top, 0px)) !important;
+  }
+  .hero-section {
+    margin: -7rem -1.5rem 2rem !important;
+    border-radius: 0 0 22px 22px; min-height: auto;
+  }
+  .hero-inner { padding: 2.25rem 1.5rem; gap: 1.75rem; }
+
+  /* Ensure Streamlit's collapsible sidebar toggle is clearly visible and tappable */
+  [data-testid="stSidebarCollapsedControl"],
+  [data-testid="stExpandSidebarButton"] {
+    top: calc(10px + env(safe-area-inset-top, 0px)) !important;
+    left: calc(10px + env(safe-area-inset-left, 0px)) !important;
+    z-index: 9500 !important;
+  }
+  [data-testid="stSidebarCollapsedControl"] button,
+  [data-testid="stExpandSidebarButton"] {
+    min-width: 42px !important; min-height: 42px !important;
+    background: hsl(var(--surface) / .92) !important;
+    border: 1px solid hsl(var(--stroke)) !important;
+    border-radius: 10px !important;
+    color: hsl(var(--text)) !important;
+  }
+
+  /* Scrollable Streamlit tabs on tablet & mobile */
+  [data-baseweb="tab-list"] {
+    overflow-x: auto !important; flex-wrap: nowrap !important;
+    scrollbar-width: none; -webkit-overflow-scrolling: touch;
+    gap: 6px !important; padding-bottom: 4px;
+  }
+  [data-baseweb="tab-list"]::-webkit-scrollbar { display: none; }
+  [data-baseweb="tab"] { flex-shrink: 0 !important; white-space: nowrap !important; }
+}
+
+@media (max-width: 900px) {
+  .awareness-list.cols-2,
+  .guideline-row.cols-2,
+  .cards-row.cols-2,
+  .cards-row.cols-3 {
+    grid-template-columns: 1fr !important;
+  }
+
+  /* Stack multi-column Streamlit layouts cleanly on <= 900px,
+     while keeping compact UI headers (floating AI header, mobile portal nav) horizontal */
+  div[data-testid="stHorizontalBlock"]:not(.st-key-floating_ai_header div[data-testid="stHorizontalBlock"]):not(.st-key-mobile_portal_nav div[data-testid="stHorizontalBlock"]) {
+    flex-direction: column !important;
+    gap: 12px !important;
+  }
+  div[data-testid="stHorizontalBlock"]:not(.st-key-floating_ai_header div[data-testid="stHorizontalBlock"]):not(.st-key-mobile_portal_nav div[data-testid="stHorizontalBlock"]) > div[data-testid="stColumn"] {
+    width: 100% !important;
+    flex: 1 1 100% !important;
+    min-width: 0 !important;
+  }
+  /* Hide empty spacer columns (used around centered login_card) so they don't add blank vertical gaps */
+  div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"]:has(> div:empty),
+  div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"]:empty {
+    display: none !important;
+  }
+  .st-key-login_card { width: 100% !important; max-width: 440px !important; margin: 0 auto !important; }
+  .st-key-floating_ai_header div[data-testid="stHorizontalBlock"] {
+    flex-direction: row !important; flex-wrap: nowrap !important; align-items: center !important;
+  }
+  .st-key-floating_ai_header div[data-testid="stColumn"] {
+    min-width: 0 !important;
+  }
+}
+
+@media (max-width: 767px) {
+  .hero-section .hero-ctas {
+    display: grid;
+    grid-template-columns: max-content max-content;
+    gap: 10px;
+    justify-content: start;
+    align-items: center;
+  }
+  .hero-section .hero-ctas .btn {
+    width: auto; padding: 9px 16px; font-size: 12.5px; min-height: 38px;
+    white-space: nowrap;
+  }
+  .hero-section .hero-ctas .btn-outline {
+    grid-column: 1 / -1;
+    justify-self: start;
+  }
+}
+
+@media (max-width: 640px) {
+  .block-container {
+    padding: calc(4.25rem + env(safe-area-inset-top, 0px)) calc(1rem + env(safe-area-inset-right, 0px)) calc(1.75rem + env(safe-area-inset-bottom, 0px)) calc(1rem + env(safe-area-inset-left, 0px)) !important;
+  }
+  .block-container:has(.hero-section) {
+    padding-top: 0 !important;
+  }
+  .hero-section {
+    margin: -5.5rem -1rem 1.5rem !important;
+    border-radius: 0 0 20px 20px;
+  }
+  .hero-inner { padding: 1.75rem 1.15rem 1.5rem; gap: 1.35rem; }
+  .hero-eyebrow { font-size: 10px; letter-spacing: .22em; margin-bottom: 12px; }
+  .hero-heading { font-size: clamp(2.2rem, 9.5vw, 3rem); line-height: 1.02; margin-bottom: 14px; }
+  .hero-desc { font-size: 14px; line-height: 1.55; margin-bottom: 20px; max-width: 100%; }
+  .hero-ctas {
+    display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+    margin-bottom: 14px;
+  }
+  .hero-ctas .btn {
+    width: auto; justify-content: center; text-align: center;
+    padding: 9px 16px; font-size: 12.5px; min-height: 38px;
+    white-space: nowrap;
+  }
+  .hero-section .hero-ctas {
+    display: grid;
+    grid-template-columns: max-content max-content;
+    gap: 10px;
+    justify-content: start;
+    align-items: center;
+  }
+  .hero-section .hero-ctas .btn-outline {
+    grid-column: 1 / -1;
+    justify-self: start;
+  }
+  .hero-visual-frame { aspect-ratio: 16 / 10; max-height: 230px; border-radius: 16px; }
+  .hero-glass { left: 10px; right: 10px; bottom: 10px; padding: 10px 12px; border-radius: 12px; }
+  .section { padding: 1.5rem 0; }
+  .section-header { margin-bottom: 1.25rem; }
+  .section-heading { font-size: clamp(1.75rem, 7.5vw, 2.25rem); }
+
+  #awareness { padding: 2.25rem 1.15rem; min-height: auto; border-radius: 18px; }
+  .dataset-panel { padding: 20px 16px; gap: 18px; border-radius: 16px; }
+  .final-cta { padding: 2.75rem 1.2rem; border-radius: 18px; }
+  .footer-top { flex-direction: column; gap: 18px; }
+
+  .panel,
+  .st-key-patient_info_card,
+  .st-key-mammogram_info_card,
+  .st-key-login_card {
+    padding: 18px 14px !important; border-radius: 16px !important;
+  }
+
+  .factor { grid-template-columns: 1fr 40px; gap: 8px 10px; }
+  .factor-meter { grid-column: 1 / -1; order: 3; }
+
+  .report-sheet { padding: 18px 14px; }
+  .report-meta { grid-template-columns: 1fr; }
+  .summary-row { flex-wrap: wrap; gap: 4px 10px; }
+  .summary-row strong { text-align: left; }
+  .login-trust-row { flex-wrap: wrap; gap: 10px 16px; }
+
+  /* Prevent iOS Safari zoom on input focus */
+  div[data-testid="stTextInput"] input,
+  div[data-testid="stNumberInput"] input,
+  div[data-testid="stSelectbox"] div[data-baseweb="select"] {
+    font-size: 16px !important;
+  }
+}
+
+@media (max-width: 480px) {
+  /* 0. Compact mobile hero: single-column stack, text/CTAs first, compact un-cropped mammogram card below */
+  .hero-section {
+    margin: -5.5rem -1rem 1.25rem !important;
+    min-height: auto !important;
+    border-radius: 0 0 20px 20px;
+    align-items: stretch !important;
+  }
+  .hero-inner {
+    grid-template-columns: minmax(0, 1fr) !important;
+    padding: 1.15rem 1rem 1rem !important;
+    gap: 0.9rem !important;
+  }
+  .hero-inner > div {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .hero-eyebrow {
+    font-size: 9.5px !important;
+    letter-spacing: .2em !important;
+    margin-bottom: 8px !important;
+  }
+  .hero-heading {
+    font-size: clamp(1.9rem, 8.8vw, 2.55rem) !important;
+    line-height: 1.04 !important;
+    margin-bottom: 10px !important;
+  }
+  .hero-desc {
+    font-size: 13px !important;
+    line-height: 1.5 !important;
+    margin-bottom: 14px !important;
+    max-width: 100% !important;
+  }
+  .hero-fineprint {
+    font-size: 10.5px !important;
+    line-height: 1.4;
+    margin-bottom: 0;
+  }
+  .hero-visual {
+    width: 100% !important;
+    min-width: 0;
+    position: relative;
+  }
+  .hero-visual-frame {
+    width: 100% !important;
+    aspect-ratio: 16 / 10 !important;
+    max-height: 225px !important;
+    padding: 0 !important;
+    border-radius: 16px !important;
+  }
+  .hero-visual-frame img {
+    width: 100% !important;
+    height: 100% !important;
+    object-fit: cover !important;
+    object-position: center !important;
+  }
+  .hero-glass {
+    left: 10px !important;
+    right: 10px !important;
+    bottom: 10px !important;
+    padding: 8px 12px !important;
+    border-radius: 12px !important;
+  }
+  .hero-glass-row {
+    font-size: 9px !important;
+    margin-bottom: 4px !important;
+  }
+  .hero-glass-row:last-child {
+    margin-bottom: 0 !important;
+  }
+
+  /* 1. Hero login buttons: smaller, equal width & height side-by-side; Know the Signs full-width below */
+  .hero-section .hero-ctas {
+    display: grid !important;
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    gap: 10px !important;
+    width: 100%;
+    margin-bottom: 10px !important;
+    justify-content: stretch !important;
+    align-items: stretch !important;
+  }
+  .hero-section .hero-ctas .btn {
+    width: 100% !important;
+    min-width: 0 !important;
+    height: 38px !important;
+    min-height: 38px !important;
+    padding: 0 10px !important;
+    font-size: 12px !important;
+    justify-content: center !important;
+    white-space: nowrap;
+  }
+  .hero-section .hero-ctas .btn-outline {
+    grid-column: 1 / -1 !important;
+    justify-self: stretch !important;
+    width: 100% !important;
+  }
+
+  /* 2. The Project (#about), Background & Feature cards: compact header, typography, and balanced 2-column grid */
+  .section {
+    padding: 1.25rem 0 !important;
+  }
+  .section-header {
+    margin-bottom: 1rem !important;
+  }
+  .eyebrow-row {
+    margin-bottom: 10px !important;
+  }
+  .eyebrow {
+    font-size: 10px !important;
+    letter-spacing: .22em !important;
+  }
+  .section-heading {
+    font-size: clamp(1.6rem, 7.2vw, 2.05rem) !important;
+    line-height: 1.12 !important;
+  }
+  .section-sub {
+    font-size: 13px !important;
+    line-height: 1.55 !important;
+    margin-top: 10px !important;
+  }
+  .cards-row,
+  .cards-row.cols-2,
+  .cards-row.cols-3 {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    gap: 10px !important;
+  }
+  .cards-row .intro-card:last-child:nth-child(odd) {
+    grid-column: 1 / -1;
+  }
+  .intro-card {
+    padding: 14px 12px !important;
+    border-radius: 14px !important;
+    min-width: 0;
+  }
+  .intro-card .num {
+    font-size: 22px !important;
+    margin-bottom: 8px !important;
+  }
+  .intro-card h3 {
+    font-size: 11.5px !important;
+    line-height: 1.35 !important;
+    letter-spacing: .06em !important;
+    margin-bottom: 6px !important;
+    overflow-wrap: break-word;
+  }
+  .intro-card p {
+    font-size: 12px !important;
+    line-height: 1.5 !important;
+    overflow-wrap: break-word;
+  }
+
+  /* 3. Awareness section (#awareness): compact 2-column grid instead of 8 tall rows */
+  #awareness {
+    padding: 1.5rem 1rem !important;
+    min-height: auto !important;
+    border-radius: 16px !important;
+  }
+  #awareness .section-header {
+    margin-bottom: 0.9rem !important;
+  }
+  #awareness .eyebrow-row {
+    margin-bottom: 8px !important;
+  }
+  #awareness .eyebrow {
+    font-size: 10px !important;
+    letter-spacing: .22em !important;
+  }
+  #awareness .section-heading {
+    font-size: clamp(1.55rem, 7vw, 2rem) !important;
+    line-height: 1.12 !important;
+  }
+  #awareness .section-sub {
+    font-size: 12.5px !important;
+    line-height: 1.5 !important;
+    margin-top: 8px !important;
+  }
+  .awareness-list,
+  .awareness-list.cols-2 {
+    width: 100% !important;
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    grid-auto-rows: 1fr !important;
+    gap: 8px !important;
+    margin: 4px auto 0 !important;
+  }
+  .awareness-list-item {
+    flex-direction: column !important;
+    align-items: center !important;
+    justify-content: center !important;
+    text-align: center !important;
+    gap: 5px !important;
+    width: 100%;
+    height: 100%;
+    padding: 8px 7px !important;
+    border-radius: 10px !important;
+    background: rgba(10, 6, 9, 0.45);
+    border: 1px solid rgba(255,255,255,.12) !important;
+    min-width: 0;
+  }
+  .awareness-list-icon {
+    width: 22px !important;
+    height: 22px !important;
+    border-radius: 7px !important;
+    margin-top: 0 !important;
+  }
+  .awareness-list-icon svg {
+    width: 12px !important;
+    height: 12px !important;
+  }
+  .awareness-list-item strong {
+    font-size: 10.5px !important;
+    line-height: 1.25 !important;
+    margin-bottom: 1px !important;
+    overflow-wrap: break-word;
+  }
+  .awareness-list-item span {
+    font-size: 9.5px !important;
+    line-height: 1.3 !important;
+    display: block;
+    overflow-wrap: break-word;
+  }
+  #awareness .awareness-footnote {
+    font-size: 10.5px !important;
+    line-height: 1.45 !important;
+    margin-top: 12px !important;
+  }
+  #awareness .awareness-content > div:last-child {
+    gap: 8px !important;
+    margin-top: 14px !important;
+  }
+  #awareness .btn {
+    width: 100% !important;
+    justify-content: center !important;
+    padding: 9px 12px !important;
+    font-size: 11.5px !important;
+    min-height: 36px !important;
+  }
+
+  /* 4. How It Works (#how-it-works / .pipeline): compact step cards without negative-margin overflow */
+  #how-it-works.section {
+    padding: 1.25rem 0 !important;
+  }
+  #how-it-works .section-header {
+    margin-bottom: 1rem !important;
+  }
+  #how-it-works .eyebrow-row {
+    margin-bottom: 8px !important;
+  }
+  #how-it-works .eyebrow {
+    font-size: 10px !important;
+    letter-spacing: .22em !important;
+  }
+  #how-it-works .section-heading {
+    font-size: clamp(1.6rem, 7.2vw, 2.05rem) !important;
+    line-height: 1.12 !important;
+  }
+  .pipeline {
+    flex-direction: column !important;
+    gap: 10px !important;
+    width: 100%;
+  }
+  .pipeline-step {
+    display: grid !important;
+    grid-template-columns: 32px minmax(0, 1fr) !important;
+    grid-template-rows: auto auto !important;
+    column-gap: 12px !important;
+    row-gap: 3px !important;
+    align-items: start !important;
+    width: 100%;
+    text-align: left !important;
+    padding: 12px !important;
+    border-left: none !important;
+    background: hsl(var(--surface));
+    border: 1px solid hsl(var(--stroke));
+    border-radius: 14px;
+    min-width: 0;
+  }
+  .pipeline-num {
+    grid-column: 1;
+    grid-row: 1 / 3;
+    align-self: center;
+    margin: 0 !important;
+    width: 32px !important;
+    height: 32px !important;
+    font-size: 11px !important;
+  }
+  .pipeline-step strong {
+    grid-column: 2;
+    grid-row: 1;
+    font-size: 11.5px !important;
+    letter-spacing: .08em !important;
+    margin-bottom: 0 !important;
+  }
+  .pipeline-step p {
+    grid-column: 2;
+    grid-row: 2;
+    font-size: 11.5px !important;
+    line-height: 1.45 !important;
+    margin: 0 !important;
+    overflow-wrap: break-word;
+  }
+
+  /* 5. Dataset section (.dataset-panel): balanced 3-metric row & 2x2 tag grid */
+  .dataset-panel {
+    padding: 16px 14px !important;
+    gap: 14px !important;
+    border-radius: 14px !important;
+  }
+  .dataset-panel > div {
+    min-width: 0;
+  }
+  .dataset-name {
+    font-size: clamp(1.9rem, 8.5vw, 2.5rem) !important;
+    line-height: 1.05 !important;
+  }
+  .dataset-desc {
+    font-size: 12.5px !important;
+    line-height: 1.55 !important;
+    margin-top: 8px !important;
+  }
+  .dataset-metrics {
+    display: grid !important;
+    grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+    gap: 8px !important;
+    margin-top: 14px !important;
+  }
+  .dataset-metric {
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid hsl(var(--stroke));
+    border-radius: 10px;
+    padding: 8px 6px;
+    text-align: center;
+    min-width: 0;
+  }
+  .dataset-metric strong {
+    font-size: 20px !important;
+    line-height: 1.1;
+  }
+  .dataset-metric span {
+    font-size: 9px !important;
+    letter-spacing: .05em !important;
+    display: block;
+    margin-top: 3px;
+  }
+  .dataset-tags {
+    display: grid !important;
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    gap: 8px !important;
+  }
+  .dataset-tag {
+    padding: 7px 8px !important;
+    font-size: 10px !important;
+    letter-spacing: .06em !important;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* 6. Doctor & Patient sign-in cards (.st-key-login_card) */
+  .login-topspace {
+    display: none !important;
+    height: 0 !important;
+  }
+  .st-key-login_card {
+    padding: 20px 16px !important;
+    border-radius: 16px !important;
+    max-width: 100% !important;
+  }
+  .login-badge {
+    font-size: 10px !important;
+    margin-bottom: 10px !important;
+  }
+  .login-logo {
+    gap: 6px !important;
+    margin-bottom: 14px !important;
+  }
+  .login-logo img {
+    max-width: 115px !important;
+    height: auto !important;
+  }
+  .login-logo p {
+    font-size: 12px !important;
+    line-height: 1.45 !important;
+    margin-top: 2px !important;
+  }
+  .login-logo p br {
+    display: none;
+  }
+  .login-divider {
+    margin: 4px 0 14px !important;
+  }
+  .st-key-login_card div[data-testid="stForm"] {
+    border: none !important;
+    padding: 0 !important;
+  }
+  .st-key-login_card div[data-testid="stFormSubmitButton"] button {
+    width: 100% !important;
+    min-height: 42px !important;
+    border-radius: 999px !important;
+    font-size: 13.5px !important;
+    font-weight: 600 !important;
+  }
+  .st-key-login_card [data-baseweb="tab-list"] {
+    gap: 6px !important;
+    margin-bottom: 10px !important;
+  }
+  .st-key-login_card [data-baseweb="tab"] {
+    flex: 1 1 0 !important;
+    justify-content: center !important;
+    font-size: 12.5px !important;
+    padding: 8px 10px !important;
+  }
+
+  /* 7. Doctor Portal Screening workspace */
+  .st-key-patient_info_card,
+  .st-key-mammogram_info_card,
+  .panel {
+    padding: 16px 14px !important;
+    border-radius: 14px !important;
+    margin-bottom: 14px !important;
+  }
+  .stepper {
+    display: grid !important;
+    grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+    gap: 6px !important;
+    margin-bottom: 16px !important;
+  }
+  .step {
+    min-width: 0 !important;
+    flex-direction: column !important;
+    align-items: center !important;
+    text-align: center !important;
+    gap: 4px !important;
+    padding: 8px 4px !important;
+    font-size: 11px !important;
+  }
+  section[data-testid="stFileUploaderDropzone"] {
+    padding: 14px 12px !important;
+    border-radius: 14px !important;
+  }
+  .upload-preview-grid,
+  .result-grid,
+  .explanation-layout {
+    gap: 12px !important;
+  }
+  .summary-card h2 {
+    font-size: 15px !important;
+    margin-bottom: 10px !important;
+  }
+  .summary-row {
+    display: flex !important;
+    justify-content: space-between !important;
+    align-items: baseline !important;
+    flex-wrap: nowrap !important;
+    gap: 12px !important;
+    font-size: 11.5px !important;
+    padding: 8px 0 !important;
+  }
+  .summary-row > span:first-child {
+    flex: 0 0 auto;
+  }
+  .summary-row strong {
+    flex: 1 1 auto;
+    min-width: 0;
+    text-align: right !important;
+    font-size: 12px !important;
+    line-height: 1.35;
+    overflow-wrap: break-word;
+    word-break: break-word;
+  }
+  .summary-row strong span {
+    display: block;
+    font-size: 10px !important;
+    margin-top: 2px;
+  }
+  .report-sheet {
+    padding: 16px 12px !important;
+    border-radius: 12px !important;
+  }
+  .report-brand {
+    flex-direction: column !important;
+    align-items: flex-start !important;
+    gap: 6px !important;
+    padding-bottom: 12px !important;
+  }
+  .report-signal {
+    padding: 12px !important;
+    gap: 10px !important;
+  }
+  .signal-pill {
+    width: 48px !important;
+    height: 48px !important;
+    font-size: 13px !important;
+    border-width: 4px !important;
+  }
+  .report-factors-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    gap: 8px !important;
+  }
+  .report-factor-item {
+    padding: 10px !important;
+    min-width: 0;
+    overflow-wrap: break-word;
+  }
+  .report-factor-item strong {
+    font-size: 13px !important;
+  }
+  .stApp div[data-testid="stButton"] button,
+  .stApp div[data-testid="stDownloadButton"] button {
+    min-height: 42px !important;
+    border-radius: 999px !important;
+  }
+}
+
+@media (max-width: 345px) {
+  .hero-inner {
+    padding: 1rem 0.85rem 0.9rem !important;
+    gap: 0.75rem !important;
+  }
+  .hero-heading {
+    font-size: 1.85rem !important;
+  }
+  .hero-desc {
+    font-size: 12.5px !important;
+    margin-bottom: 12px !important;
+  }
+  .hero-visual-frame {
+    max-height: 195px !important;
+    padding: 0 !important;
+  }
+  .hero-section .hero-ctas .btn {
+    font-size: 11px !important;
+    padding: 0 6px !important;
+    height: 36px !important;
+    min-height: 36px !important;
+  }
+  .intro-card {
+    padding: 12px 10px !important;
+  }
+  #awareness {
+    padding: 1.25rem 0.85rem !important;
+  }
+  .awareness-list-item {
+    padding: 7px 6px !important;
+  }
+  .pipeline-step {
+    padding: 10px !important;
+    column-gap: 10px !important;
+  }
+  .dataset-panel {
+    padding: 14px 12px !important;
+  }
+  .dataset-name {
+    font-size: 1.85rem !important;
+  }
+  .dataset-metric strong {
+    font-size: 18px !important;
+  }
+  .dataset-metric span {
+    font-size: 8.5px !important;
+  }
+  .dataset-tag {
+    font-size: 9px !important;
+    padding: 6px 6px !important;
+  }
+  .st-key-login_card {
+    padding: 16px 12px !important;
+  }
+  .login-logo img {
+    max-width: 100px !important;
+  }
+  .st-key-patient_info_card,
+  .st-key-mammogram_info_card,
+  .panel {
+    padding: 14px 12px !important;
+  }
+  .report-factors-grid {
+    gap: 6px !important;
+  }
+  .report-factor-item {
+    padding: 8px !important;
+  }
+}
 </style>
 """
 
@@ -2001,39 +3306,17 @@ div[data-testid="stChatMessageContent"] p {
 # sheet relies on .stApp-scoped !important overrides (see CSS above) that only
 # exist inside the Streamlit page, so the exported file needs its own copy.
 REPORT_EXPORT_CSS = """
-body { font-family: Arial, Helvetica, sans-serif; background:#f3f6f6; color:#18313a; margin:0; padding:32px 16px; }
-.report-sheet { max-width:860px; margin:0 auto; padding:30px; background:#fff; border:1px solid #dce7e9; border-radius:8px; }
-.report-sheet * { color:#18313a; box-sizing:border-box; }
-.report-brand { display:flex; justify-content:space-between; align-items:center; padding-bottom:20px; border-bottom:1px solid #dce7e9; font-size:11px; color:#6c7d82; }
-.report-brand .brand { font-size:15px; display:flex; align-items:center; gap:8px; }
-.brand-mark { display:inline-flex; align-items:center; justify-content:center; width:24px; height:24px; font-size:13px; border-radius:7px; background:linear-gradient(135deg,#F6A6C1,#C9578B); }
-.report-title { display:flex; justify-content:space-between; align-items:flex-start; margin:24px 0 18px; flex-wrap:wrap; gap:10px; }
-.report-title h2 { font-size:21px; margin:4px 0 0; }
-.eyebrow { text-transform:uppercase; font-size:11px; letter-spacing:.14em; color:#c9578b; font-weight:700; }
-.status { border-radius:20px; padding:4px 11px; font-size:10.5px; font-weight:700; display:inline-block; }
-.status.amber { background:#fdf0f5; color:#b24a74; }
-.status.green { background:#eaf8f2; color:#1c5e4b; }
-.report-meta { display:grid; grid-template-columns:repeat(4,1fr); gap:14px; background:#f7fafa; border:1px solid #e4eeee; border-radius:7px; padding:14px; }
-.report-meta div { display:flex; flex-direction:column; gap:3px; }
-.report-meta span { color:#829194; font-size:10px; }
-.report-meta strong { font-size:12.5px; }
-.report-signal { display:flex; align-items:center; justify-content:space-between; margin-top:20px; padding:16px; border-radius:8px; gap:12px; flex-wrap:wrap; }
-.report-signal.amber-bg { background:#fff8e9; border:1px solid #f0dfba; }
-.report-signal.green-bg { background:#eaf8f2; border:1px solid #c5edd9; }
-.report-signal strong { font-size:16px; color:#604c27; }
-.report-signal.green-bg strong { color:#1c5e4b; }
-.report-signal p { color:#8d784e; font-size:11px; margin:3px 0 0; }
-.report-signal.green-bg p { color:#39856f; }
-.signal-pill { width:58px; height:58px; border-radius:50%; display:flex; align-items:center; justify-content:center; border:5px solid #e8c77f; color:#835f1f; font-size:15px; font-weight:750; flex-shrink:0; }
-.signal-pill.green { border-color:#79cbb2; color:#1c5e4b; }
-.report-section { margin-top:22px; }
-.report-section h3 { margin:0 0 8px; font-size:13px; font-weight:700; }
-.report-section p, .report-section li { color:#687a7e; font-size:12px; line-height:1.7; margin:0; }
-.report-factors-grid { display:grid; grid-template-columns:repeat(3,1fr); gap:12px; margin-top:8px; }
-.report-factor-item { background:#f8fbfb; border:1px solid #dce7e9; padding:12px; border-radius:6px; display:flex; flex-direction:column; gap:4px; }
-.report-factor-item span { font-size:10px; color:#7f9194; }
-.report-factor-item strong { font-size:15px; }
-.report-footer { margin-top:30px; border-top:1px solid #dce7e9; padding-top:14px; color:#8b999b; font-size:10px; }
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  background: #eef3f3; color: #18313a; margin: 0; padding: 36px 18px;
+  -webkit-font-smoothing: antialiased;
+}
+@media (max-width: 640px) { body { padding: 16px 10px; } }
+@page { size: A4; margin: 12mm; }
+@media print {
+  body { background: #fff; padding: 0; }
+  .rpt-report { box-shadow: none !important; border: none !important; padding: 0 !important; max-width: none !important; }
+}
 """
 
 
@@ -2056,6 +3339,15 @@ def render_intro_loader() -> None:
           try {
             var doc = window.parent.document;
             var win = window.parent;
+            // A cold load of a subpage (e.g. /Screening) renders the landing
+            // page first while the router restores the requested screen -- the
+            // intro animation would cover that restore (and can swallow clicks
+            // if it lingers), so skip it there.
+            var path = (win.location.pathname || "/").toLowerCase().replace(/\\/+$/, "");
+            var onPage = __ROUTES__.some(function (route) {
+              return path === route || path.slice(-route.length) === route;
+            });
+            if (onPage) return;
             if (doc.getElementById('oncosense-intro')) return;
             if (win.matchMedia && win.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
 
@@ -2140,7 +3432,7 @@ def render_intro_loader() -> None:
           } catch (e) { /* sandboxed - fail silently, page still works */ }
         })();
         </script>
-        """,
+        """.replace("__ROUTES__", json.dumps([r.lower() for r in PAGE_ROUTES])),
         height=0,
     )
 
